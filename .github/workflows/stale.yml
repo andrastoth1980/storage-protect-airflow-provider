@@ -1,0 +1,55 @@
+# Copyright 2026 storage-protect-airflow-provider contributors
+# SPDX-License-Identifier: Apache-2.0
+name: Close issues without requested information
+
+on:
+  schedule:
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+  issue_comment:
+    types: [created]
+
+permissions:
+  issues: write
+
+jobs:
+  answered:
+    # The reporter has answered, so the issue no longer waits for information.
+    if: >-
+      github.event_name == 'issue_comment'
+      && !github.event.issue.pull_request
+      && github.event.comment.user.login == github.event.issue.user.login
+      && contains(github.event.issue.labels.*.name, 'needs-info')
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh issue edit "$ISSUE" --remove-label needs-info
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+
+  stale:
+    if: github.event_name != 'issue_comment'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/stale@v11
+        with:
+          # Only issues that wait for an answer of the reporter.
+          only-issue-labels: "needs-info"
+          stale-issue-label: "stale"
+          # Reminder after 14 days, closed 14 days later (28 days in total).
+          days-before-issue-stale: 14
+          days-before-issue-close: 14
+          # Any activity on a stale issue removes both labels.
+          labels-to-remove-when-unstale: "needs-info"
+          stale-issue-message: >
+            This issue has been waiting for the requested information for 14 days. It will be closed
+            in 14 days if there is no answer.
+          close-issue-message: >
+            Closed because the requested information was not provided. Please comment if you can add
+            it, and the issue can be reopened.
+          close-issue-reason: "not_planned"
+          # Pull requests are never touched.
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
+          remove-pr-stale-when-updated: false

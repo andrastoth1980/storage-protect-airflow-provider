@@ -1,0 +1,26 @@
+[
+  [
+    {
+      "hdr": [
+        "DATE_TIME",
+        "MSGNO",
+        "PROCESS",
+        "MESSAGE"
+      ],
+      "items": [
+        {
+          "DATE_TIME": "2026-12-24 10:00:00.000000",
+          "MSGNO": 2034,
+          "PROCESS": null,
+          "MESSAGE": "ANR2034E SELECT: No match found using this criteria."
+        },
+        {
+          "DATE_TIME": "2026-12-24 10:00:01.000000",
+          "MSGNO": 2035,
+          "PROCESS": null,
+          "MESSAGE": "ANR2035E QUERY: Administrator EXAMPLE is not authorized."
+        }
+      ]
+    }
+  ]
+]

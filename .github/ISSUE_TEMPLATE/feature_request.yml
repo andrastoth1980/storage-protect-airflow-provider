@@ -1,0 +1,47 @@
+# Copyright 2026 storage-protect-airflow-provider contributors
+# SPDX-License-Identifier: Apache-2.0
+name: Feature request
+description: Suggest an improvement
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue is public.** Do not include credentials, internal names, addresses or other confidential data.
+
+        Version 0.1 is read-only on purpose. Requests for commands that change the server are collected for a later version.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Which problem do you want to solve?
+      description: Describe the task, not only the solution
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: For example the operator or sensor, its parameters, and the QUERY command or SQL table it needs
+    validations:
+      required: true
+  - type: dropdown
+    id: access
+    attributes:
+      label: Does it change anything on the server?
+      options:
+        - "No, read-only"
+        - "Yes"
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and current workaround
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Contribution
+      options:
+        - label: I can help to test this with a Storage Protect test server.
+        - label: I want to submit a pull request.

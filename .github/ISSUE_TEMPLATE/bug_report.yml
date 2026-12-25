@@ -1,0 +1,86 @@
+# Copyright 2026 storage-protect-airflow-provider contributors
+# SPDX-License-Identifier: Apache-2.0
+name: Bug report
+description: Report a problem with the provider
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue is public. Remove all confidential data before you submit it:** passwords, tokens, host names, IP addresses, server, node, VM, domain and user names, file paths and ticket numbers. Replace them with placeholders such as `NODE_01`. Check screenshots and log files, too.
+
+        Do **not** report security vulnerabilities here. See `SECURITY.md`.
+  - type: input
+    id: provider-version
+    attributes:
+      label: Provider version
+      description: Version or commit
+      placeholder: 0.1.0.dev0
+    validations:
+      required: true
+  - type: input
+    id: airflow-version
+    attributes:
+      label: Apache Airflow version
+      placeholder: 3.4.1
+    validations:
+      required: true
+  - type: input
+    id: python-version
+    attributes:
+      label: Python version
+      placeholder: "3.13"
+    validations:
+      required: true
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Transport
+      options:
+        - rest
+        - dsmadmc
+        - both
+        - not relevant
+    validations:
+      required: true
+  - type: input
+    id: server-version
+    attributes:
+      label: IBM Storage Protect version
+      description: Server and Operations Center version; for dsmadmc also the client version and operating system. Leave it empty only if no server is involved, e.g. for an import error.
+      placeholder: Server 8.1.27, client 8.1.27 on Ubuntu 24.04
+  - type: input
+    id: message-codes
+    attributes:
+      label: ANR / ANS message codes
+      description: Codes from the error message or the activity log, if there are any
+      placeholder: ANR2034E, ANS1592E
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: Smallest DAG or query that shows the problem, with invented names
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Task log
+      description: Relevant lines only, anonymized. The provider masks only some credentials, so check every line.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Confirmation
+      options:
+        - label: I removed all credentials, internal names, addresses and other confidential data.
+          required: true
+        - label: I searched the existing issues.
+          required: true

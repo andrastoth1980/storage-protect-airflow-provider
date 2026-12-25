@@ -1,0 +1,225 @@
+# Copyright 2026 storage-protect-airflow-provider contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Airflow hook for IBM Storage Protect (TSM), read-only in v0.1."""
+
+from __future__ import annotations
+
+from collections.abc import Generator
+from typing import Any
+
+from storage_protect_airflow_provider._compat import (
+    BaseHook,
+    get_async_connection,
+    get_async_extra_dejson,
+)
+from storage_protect_airflow_provider.exceptions import StorageProtectConfigError
+from storage_protect_airflow_provider.hooks.transports.base import (
+    StorageProtectTransport,
+    StreamingTransport,
+)
+from storage_protect_airflow_provider.hooks.transports.cli import (
+    DEFAULT_CLI_LOCALE,
+    DEFAULT_CLI_TIMEOUT_SECONDS,
+    DsmadmcCliTransport,
+)
+from storage_protect_airflow_provider.hooks.transports.rest import (
+    DEFAULT_REST_TIMEOUT_SECONDS,
+    OperationsCenterRestTransport,
+    build_base_url,
+)
+from storage_protect_airflow_provider.parsers.redact import redacted_excerpt
+from storage_protect_airflow_provider.result import CommandResult
+from storage_protect_airflow_provider.time_window import get_server_zone
+from storage_protect_airflow_provider.validation import parse_strict_bool, validate_timeout
+
+
+def _parse_verify_ssl(value: Any) -> bool | str:
+    """Return a boolean, or the path of a CA bundle."""
+    if isinstance(value, str) and ("/" in value or "\\" in value or value.endswith(".pem")):
+        return value
+    return parse_strict_bool(value, default=True)
+
+
+def _optional_text(extra: dict[str, Any], key: str) -> str | None:
+    value = extra.get(key)
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise StorageProtectConfigError(f"Connection extra {key!r} must be text.")
+    return value
+
+
+class StorageProtectHook(BaseHook):
+    """Run read-only commands through the REST API or the ``dsmadmc`` client.
+
+    The connection extra ``transport`` selects ``"rest"`` (default) or ``"dsmadmc"``. Use
+    ``"dsmadmc"`` for queries that run longer than the ~4-minute limit of Operations Center.
+    """
+
+    conn_name_attr = "storage_protect_conn_id"
+    default_conn_name = "storage_protect_default"
+    conn_type = "ibm_storage_protect"
+    hook_name = "IBM Storage Protect"
+
+    def __init__(
+        self,
+        storage_protect_conn_id: str = default_conn_name,
+        *,
+        transport_override: str | None = None,
+    ) -> None:
+        super().__init__()
+        self.storage_protect_conn_id = storage_protect_conn_id
+        self.transport_override = transport_override
+        self._connection: Any = None
+        self._extra: dict[str, Any] | None = None
+        self._transport: StorageProtectTransport | None = None
+
+    def _get_connection(self) -> Any:
+        if self._connection is None:
+            self._connection = self.get_connection(self.storage_protect_conn_id)
+        return self._connection
+
+    @staticmethod
+    def _validate_extra(extra: Any) -> dict[str, Any]:
+        if extra is None:
+            return {}
+        if not isinstance(extra, dict):
+            raise StorageProtectConfigError("The connection extra must be a JSON object.")
+        return extra
+
+    def _get_extra(self) -> dict[str, Any]:
+        if self._extra is None:
+            self._extra = self._validate_extra(self._get_connection().extra_dejson)
+        return self._extra
+
+    async def get_async_transport(self) -> OperationsCenterRestTransport:
+        """Return the REST transport without blocking the event loop."""
+        if self._connection is None:
+            connection = await get_async_connection(self.storage_protect_conn_id, hook=self)
+            self._extra = self._validate_extra(await get_async_extra_dejson(connection))
+            self._connection = connection
+        transport = self.get_transport()
+        if not isinstance(transport, OperationsCenterRestTransport):
+            raise StorageProtectConfigError("Only the 'rest' transport can run asynchronously.")
+        return transport
+
+    def get_transport_name(self) -> str:
+        """Return ``"rest"`` or ``"dsmadmc"``, as selected by the override or the connection."""
+        name = (
+            self.transport_override or _optional_text(self._get_extra(), "transport") or "rest"
+        ).lower()
+        if name not in ("rest", "dsmadmc"):
+            raise StorageProtectConfigError(
+                f"Unsupported transport {name!r}; choose 'rest' or 'dsmadmc'."
+            )
+        return name
+
+    def get_transport(self) -> StorageProtectTransport:
+        """Build and cache the transport described by the connection."""
+        if self._transport is None:
+            if self.get_transport_name() == "rest":
+                self._transport = self._build_rest_transport(self._get_extra())
+            else:
+                self._transport = self._build_cli_transport(self._get_extra())
+        return self._transport
+
+    def _server_name(self, extra: dict[str, Any]) -> str:
+        return _optional_text(extra, "server_name") or self._get_connection().schema or ""
+
+    def _build_rest_transport(self, extra: dict[str, Any]) -> OperationsCenterRestTransport:
+        conn = self._get_connection()
+        use_https = extra.get("use_https")
+        return OperationsCenterRestTransport(
+            base_url=build_base_url(
+                conn.host or "",
+                conn.port,
+                # null means "not set": only an explicit false may send the password in clear text.
+                use_https=None if use_https is None else parse_strict_bool(use_https),
+            ),
+            username=conn.login or "",
+            password=conn.password or "",
+            server_name=self._server_name(extra),
+            api_version=_optional_text(extra, "api_version") or "1.0",
+            verify_ssl=_parse_verify_ssl(extra.get("verify_ssl")),
+            timeout_seconds=validate_timeout(
+                extra.get("request_timeout_seconds", DEFAULT_REST_TIMEOUT_SECONDS),
+                "request_timeout_seconds",
+            ),
+        )
+
+    def _build_cli_transport(self, extra: dict[str, Any]) -> DsmadmcCliTransport:
+        conn = self._get_connection()
+        timeout = extra.get("cli_timeout_seconds", DEFAULT_CLI_TIMEOUT_SECONDS)
+        return DsmadmcCliTransport(
+            server_name=self._server_name(extra),
+            admin_id=conn.login,
+            password=conn.password,
+            dsmadmc_path=_optional_text(extra, "dsmadmc_path") or "dsmadmc",
+            optfile=_optional_text(extra, "optfile"),
+            dsm_dir=_optional_text(extra, "dsm_dir"),
+            dsm_config=_optional_text(extra, "dsm_config"),
+            dsm_log=_optional_text(extra, "dsm_log"),
+            errorlogname=_optional_text(extra, "errorlogname"),
+            locale=_optional_text(extra, "cli_locale") or DEFAULT_CLI_LOCALE,
+            timeout_seconds=(
+                None if timeout is None else validate_timeout(timeout, "cli_timeout_seconds")
+            ),
+        )
+
+    def get_server_timezone(self) -> str | None:
+        """Return the validated ``server_timezone`` option, or None if it is not set."""
+        name = _optional_text(self._get_extra(), "server_timezone")
+        if name is not None:
+            get_server_zone(name)
+        return name
+
+    def execute(self, command: str, *, expected_columns: int | None = None) -> CommandResult:
+        """Run a ``SELECT`` or ``QUERY``; the transport rejects any other command."""
+        return self.get_transport().execute(command, expected_columns=expected_columns)
+
+    def stream_rows(
+        self, query: str, *, expected_columns: int | None = None
+    ) -> Generator[list[Any], None, None]:
+        """Stream the rows of a ``SELECT`` (only with the ``dsmadmc`` transport)."""
+        transport = self.get_transport()
+        if not isinstance(transport, StreamingTransport):
+            raise StorageProtectConfigError("Streaming requires the 'dsmadmc' transport.")
+        return transport.stream_rows(query, expected_columns=expected_columns)
+
+    def get_conn(self) -> StorageProtectTransport:
+        """Return the active transport instance."""
+        return self.get_transport()
+
+    def test_connection(self) -> tuple[bool, str]:
+        """Run ``QUERY STATUS`` once, without retries."""
+        try:
+            self.execute("QUERY STATUS")
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {redacted_excerpt(str(exc))}"
+        return True, "Connection successful (QUERY STATUS)."
+
+    @classmethod
+    def get_connection_form_widgets(cls) -> dict[str, Any]:
+        """Return optional Airflow UI connection form widgets (none in v0.1)."""
+        return {}
+
+    @classmethod
+    def get_ui_field_behaviour(cls) -> dict[str, Any]:
+        """Customize Airflow Connection UI field labels."""
+        return {
+            "hidden_fields": [],
+            "relabeling": {
+                "host": "Operations Center Host / URL",
+                "schema": "Storage Protect Server Name",
+                "login": "Admin ID",
+            },
+            "placeholders": {
+                "port": "11090",
+                "schema": "SP_EXAMPLE_01",
+                "extra": (
+                    '{"transport": "rest", "verify_ssl": true, '
+                    '"request_timeout_seconds": 210, "cli_timeout_seconds": 3600, '
+                    '"server_timezone": "Europe/Berlin"}'
+                ),
+            },
+        }

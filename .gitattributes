@@ -1,0 +1,3 @@
+* text=auto eol=lf
+# Recorded server output must stay identical byte for byte.
+tests/fixtures/** -text

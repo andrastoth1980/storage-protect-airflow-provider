@@ -1,0 +1,13 @@
+IBM Storage Protect
+Command Line Administrative Interface - Version 8, Release 1, Level 27.0
+(c) Copyright by IBM Corporation and other(s) 1990, 2024. All Rights Reserved.
+
+Session established with server SP_EXAMPLE_01: Linux/x86_64
+  Server Version 8, Release 1, Level 27.000
+  Server date/time: 12/24/2026 10:00:00  Last access: 12/24/2026 09:00:00
+
+ANS8000I Server command: 'select node_name, contact from nodes'.
+APP01     	
+APP02     	OPS
+
+ANS8002I Highest return code was 0.

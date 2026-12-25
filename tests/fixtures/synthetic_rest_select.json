@@ -1,0 +1,29 @@
+[
+  [
+    {
+      "hdr": [
+        "NODE_NAME",
+        "DOMAIN_NAME",
+        "LOCKED",
+        "LASTACC_TIME"
+      ],
+      "items": [
+        {
+          "NODE_NAME": "APP01   ",
+          "DOMAIN_NAME": "DOM_A",
+          "LOCKED": null,
+          "LASTACC_TIME": {
+            "secs": 1798106400,
+            "tzo": -3600
+          }
+        },
+        {
+          "NODE_NAME": "APP02",
+          "DOMAIN_NAME": "DOM_B",
+          "LOCKED": 0,
+          "LASTACC_TIME": null
+        }
+      ]
+    }
+  ]
+]
