@@ -53,7 +53,7 @@ jobs:
       - name: Prepare Airflow constraints
         run: |
           BASE="https://raw.githubusercontent.com/apache/airflow"
-          curl -fsS "$BASE/constraints-${{ matrix.airflow-version }}/constraints-${{ matrix.python-version }}.txt" \
+          curl -fsS --retry 3 --retry-delay 5 --retry-all-errors "$BASE/constraints-${{ matrix.airflow-version }}/constraints-${{ matrix.python-version }}.txt" \
             | grep -v '^apache-airflow-providers-common-compat==' > /tmp/constraints.txt
       - name: Install Airflow and provider
         run: |
@@ -101,7 +101,7 @@ jobs:
       - name: Install the wheel into a clean environment
         run: |
           BASE="https://raw.githubusercontent.com/apache/airflow"
-          curl -fsS "$BASE/constraints-${{ matrix.airflow-version }}/constraints-${{ matrix.python-version }}.txt" \
+          curl -fsS --retry 3 --retry-delay 5 --retry-all-errors "$BASE/constraints-${{ matrix.airflow-version }}/constraints-${{ matrix.python-version }}.txt" \
             | grep -v '^apache-airflow-providers-common-compat==' > /tmp/constraints.txt
           python -m venv /tmp/clean
           /tmp/clean/bin/pip install -c /tmp/constraints.txt \
