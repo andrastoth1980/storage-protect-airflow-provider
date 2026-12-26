@@ -29,31 +29,38 @@ from storage_protect_airflow_provider.exceptions import (
 )
 
 
-def _parse_version_tuple(version_str: str) -> tuple[int, int, int]:
+def _parse_version_key(version_str: str) -> tuple[int, int, int, int]:
+    """Return ``(major, minor, patch, is_final)`` so pre-releases sort below finals."""
+    raw = version_str.strip()
     parts: list[int] = []
-    for piece in version_str.split("."):
+    is_final = 1
+    for piece in raw.split("."):
         digits = ""
-        for ch in piece:
+        rest = ""
+        for idx, ch in enumerate(piece):
             if ch.isdigit():
                 digits += ch
             else:
+                rest = piece[idx:]
                 break
         if digits:
             parts.append(int(digits))
+        if rest and not rest.lower().startswith(("post", "+")):
+            is_final = 0
         if len(parts) == 3:
             break
     while len(parts) < 3:
         parts.append(0)
-    return (parts[0], parts[1], parts[2])
+    return (parts[0], parts[1], parts[2], is_final)
+
+
+def _parse_version_tuple(version_str: str) -> tuple[int, int, int]:
+    major, minor, patch, _ = _parse_version_key(version_str)
+    return (major, minor, patch)
 
 
 def _is_version_at_least(version_str: str, minimum: str) -> bool:
-    try:
-        from packaging.version import Version
-
-        return Version(version_str) >= Version(minimum)
-    except Exception:
-        return _parse_version_tuple(version_str) >= _parse_version_tuple(minimum)
+    return _parse_version_key(version_str) >= _parse_version_key(minimum)
 
 
 def _common_compat_at_least(minimum: str) -> bool:

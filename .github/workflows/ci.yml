@@ -53,7 +53,7 @@ jobs:
       - name: Prepare Airflow constraints
         run: |
           BASE="https://raw.githubusercontent.com/apache/airflow"
-          curl -fsS --retry 3 --retry-delay 5 --retry-all-errors \
+          curl -fsS --retry 5 --retry-delay 10 --retry-all-errors \
             "$BASE/constraints-${{ matrix.airflow-version }}/constraints-${{ matrix.python-version }}.txt" \
             > /tmp/constraints.txt
       - name: Install Airflow and provider
@@ -70,6 +70,7 @@ jobs:
         run: pytest -v
 
   package:
+    needs: lint
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -102,7 +103,7 @@ jobs:
       - name: Install the wheel into a clean environment
         run: |
           BASE="https://raw.githubusercontent.com/apache/airflow"
-          curl -fsS --retry 3 --retry-delay 5 --retry-all-errors \
+          curl -fsS --retry 5 --retry-delay 10 --retry-all-errors \
             "$BASE/constraints-${{ matrix.airflow-version }}/constraints-${{ matrix.python-version }}.txt" \
             > /tmp/constraints.txt
           python -m venv /tmp/clean
