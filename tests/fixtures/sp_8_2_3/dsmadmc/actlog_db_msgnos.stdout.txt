@@ -1,0 +1,3 @@
+2026-12-25 19:43:51.000000	4550	SERVER		1	ANR4550I Full database backup (process 1) completed. Total bytes backed up: 872,939,520. (SESSION: 1, PROCESS: 1)
+2026-12-26 17:29:30.000000	4551	SERVER		2	ANR4551I Incremental database backup (process 2) completed. Total bytes backed up: 436,731,904. (SESSION: 649, PROCESS: 2)
+2026-12-26 17:30:58.000000	4558	SERVER		3	ANR4558I Snapshot database backup (process 3) completed. Total bytes backed up: 940,048,384. (SESSION: 653, PROCESS: 3)

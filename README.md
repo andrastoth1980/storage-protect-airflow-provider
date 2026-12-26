@@ -32,7 +32,7 @@ Independent, **read-only** provider for Apache Airflow® that queries and monito
 | `StorageProtectExportOperator` | Streams a large `SELECT` to a CSV or JSON Lines file (`dsmadmc` only) |
 | `StorageProtectProcessSensor` | Waits for a background process and checks its closing message (`ANR0985I` / `ANR0986I`) |
 | `StorageProtectEventSensor` | Waits until a client schedule has completed on every expected node |
-| `StorageProtectDbBackupSensor` | Waits for a recent **full** database backup |
+| `StorageProtectDbBackupSensor` | Waits for a recent database backup via `DB.LAST_BACKUP_DATE` (updated by both **full** and **incremental** DB backups, not `DBSNAPSHOT`) |
 | `StorageProtectBackupFreshnessSensor` | Waits for a recent restore point of a VMware VM |
 | `StorageProtectSensorTrigger` | Async trigger behind `deferrable=True` of the four sensors |
 
@@ -44,35 +44,29 @@ it. This filter is not a security boundary, so always use an administrator witho
 
 - Python 3.11 or later
 - Apache Airflow 2.11 or 3.x
-- `apache-airflow-providers-common-compat` 1.23.0 or later
+- `apache-airflow-providers-common-compat` 1.7.0 or later
 - For the `dsmadmc` transport: Linux and an installed IBM Storage Protect administrative client
   **8.1.20 or later** (required for `-CREDENTIALSFILE`). The client is not part of this package.
 
-The test suite was run with Airflow 2.11.2 (Python 3.12) and Airflow 3.4.1 (Python 3.13).
+The test suite was run with Airflow 2.11.2 (Python 3.12) and Airflow 3.4.1 (Python 3.13), and GitHub
+Actions CI verifies installation against unmodified official Airflow constraint files across
+Airflow 2.11.0, 2.11.2, 3.0.6, and 3.4.1 (Python 3.11–3.13). See
+[`docs/tested-behavior.md`](https://github.com/andrastoth1980/storage-protect-airflow-provider/blob/main/docs/tested-behavior.md) for the full compatibility and live-lab matrix.
 
 ## Installation
 
-The package is not published on PyPI. Install it from a checkout of this repository.
-
-The official constraint files of Airflow 2.11 to 3.3 pin an older `common-compat` than this provider
-needs, so `pip` reports a conflict. Remove that single line and keep the other constraints:
+The package is not yet published on PyPI. Install it from a checkout of this repository using the
+official unmodified Airflow constraint file for your Airflow and Python version:
 
 ```bash
 AIRFLOW_VERSION=2.11.2
 PYTHON_VERSION=3.12
 BASE=https://raw.githubusercontent.com/apache/airflow
-curl -fsS "$BASE/constraints-$AIRFLOW_VERSION/constraints-$PYTHON_VERSION.txt" \
-  | grep -v '^apache-airflow-providers-common-compat==' > constraints.txt
+CONSTRAINTS="$BASE/constraints-$AIRFLOW_VERSION/constraints-$PYTHON_VERSION.txt"
 
-pip install -c constraints.txt \
-  "apache-airflow==$AIRFLOW_VERSION" \
-  "apache-airflow-providers-common-compat>=1.23.0" \
-  "httpx>=0.27.0"
-pip install --no-deps .
+pip install -c "$CONSTRAINTS" "apache-airflow==$AIRFLOW_VERSION" .
 pip check
 ```
-
-The constraint file of Airflow 3.4.1 already contains a suitable version.
 
 ## Choosing a transport
 
@@ -180,10 +174,13 @@ StorageProtectExportOperator(
 )
 ```
 
-The target file is replaced only after the client has finished successfully. After an error the
-previous file is unchanged. If the query matches no rows, `empty_file_behavior` decides:
-`"write_header"` (default), `"empty"`, or `"skip"`. With `"skip"` an **older file stays in place**
-and the operator returns `output_path=None`, so check the return value before using the file.
+The target file is written to a private (`0600`) temporary file and replaced atomically only after
+the client has finished successfully. Newly created export files have mode `0600`; replacing an
+existing regular file preserves its previous permissions. After an error the previous file is
+unchanged. If the query matches no rows, `empty_file_behavior` decides: `"write_header"` (default),
+`"empty"`, or `"skip"`. With `"skip"` an **older file stays in place** and the operator returns
+`output_path=None`, so check the return value before using the file (and note that Airflow still
+treats the task as `SUCCESS`, which will emit any static `outlets` configured on the task).
 
 ### Wait for a client schedule on a fixed list of nodes
 
@@ -240,6 +237,23 @@ StorageProtectProcessSensor(
 `start_tolerance_seconds` (default 300) earlier. A process that disappears without a closing message
 within `grace_seconds` (default 60) fails the task as an unknown outcome.
 
+### Trigger downstream DAGs with Airflow Assets (Airflow 3) / Datasets (Airflow 2.11)
+
+Standard static `outlets` work out of the box on all sensors, including `deferrable=True` (the
+outlet event is emitted only when the sensor finishes successfully, never while `DEFERRED`,
+`FAILED`, or `SKIPPED`):
+
+```python
+from airflow.sdk import Asset  # Airflow 2.11: from airflow.datasets import Dataset
+
+StorageProtectDbBackupSensor(
+    task_id="wait_for_db_backup",
+    max_age_hours=24,
+    deferrable=True,
+    outlets=[Asset("x-storage-protect://sp01/db-backup")],
+)
+```
+
 ## How the sensors decide
 
 | Situation | Result |
@@ -294,7 +308,15 @@ window. The VM sensor finds a restore point, but it cannot prove that the VM can
   transport; the sensor then runs in its synchronous mode and logs a warning.
 - **`grace_seconds` without `deferrable=True`** occupies the worker for up to that time, also in
   `reschedule` mode.
-- Database backups: only type `full`. VM names with spaces or special characters are not supported.
+- **Database backups (`StorageProtectDbBackupSensor`):** v0.1 checks `DB.LAST_BACKUP_DATE`, which
+  IBM Storage Protect updates on both **full** and **incremental** database backups (and does not
+  update on `DBSNAPSHOT`). If you strictly require a full-only check rather than full-or-incremental,
+  verify `ANR4550I` in `ACTLOG` (planned for v0.2). VM names with spaces or special characters are
+  not supported.
+- **Invalid UTF-8 in `dsmadmc` output:** invalid byte sequences are replaced with the Unicode
+  replacement character (`U+FFFD`) and a warning is logged instead of aborting the whole export, so
+  legacy non-UTF-8 file names do not fail a bulk table export. Original raw bytes of those invalid
+  sequences cannot be recovered from the exported text.
 - **Values that contain a tab or a line break are not supported with `dsmadmc`.** Under `-tab`,
   `dsmadmc` wraps tab-containing values in double quotes without escaping inner quotes, so set
   `column_names` or `expected_columns` to catch column splits as an error. `dsmadmc` replaces a line

@@ -13,11 +13,10 @@ from typing import Any
 import httpx
 import pytest
 
-pytest.importorskip("airflow.providers.common.compat.sdk", reason="Airflow is not installed")
-
-from airflow.providers.common.compat.sdk import Connection  # noqa: E402
+pytest.importorskip("airflow", reason="Airflow is not installed")
 
 from storage_protect_airflow_provider import checks  # noqa: E402
+from storage_protect_airflow_provider._compat import Connection  # noqa: E402
 from storage_protect_airflow_provider.exceptions import (  # noqa: E402
     StorageProtectAuthError,
     StorageProtectCommandError,

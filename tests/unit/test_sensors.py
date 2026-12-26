@@ -14,17 +14,16 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
-pytest.importorskip("airflow.providers.common.compat.sdk", reason="Airflow is not installed")
+pytest.importorskip("airflow", reason="Airflow is not installed")
 
-from airflow.providers.common.compat.sdk import (  # noqa: E402
+from storage_protect_airflow_provider import checks  # noqa: E402
+from storage_protect_airflow_provider._compat import (  # noqa: E402
     AirflowFailException,
     AirflowSensorTimeout,
     AirflowSkipException,
+    BaseSensorOperator,
     TaskDeferred,
 )
-
-from storage_protect_airflow_provider import checks  # noqa: E402
-from storage_protect_airflow_provider._compat import BaseSensorOperator  # noqa: E402
 from storage_protect_airflow_provider.exceptions import (  # noqa: E402
     StorageProtectAuthError,
     StorageProtectCommandError,

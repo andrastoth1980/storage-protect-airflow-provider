@@ -1,0 +1,83 @@
+[
+  {
+    "server_version": "8.2.3",
+    "scenario": "nodes_all",
+    "expected_columns": 2,
+    "expected_rows": 2,
+    "rest_status": 200,
+    "cli_rc": 0,
+    "cli_stderr": ""
+  },
+  {
+    "server_version": "8.2.3",
+    "scenario": "nodes_missing",
+    "expected_columns": 2,
+    "expected_rows": 0,
+    "rest_status": 200,
+    "cli_rc": 11,
+    "cli_stderr": ""
+  },
+  {
+    "server_version": "8.2.3",
+    "scenario": "filespaces_all",
+    "expected_columns": 6,
+    "expected_rows": 3,
+    "rest_status": 200,
+    "cli_rc": 0,
+    "cli_stderr": ""
+  },
+  {
+    "server_version": "8.2.3",
+    "scenario": "associations_all",
+    "expected_columns": 3,
+    "expected_rows": 2,
+    "rest_status": 200,
+    "cli_rc": 0,
+    "cli_stderr": ""
+  },
+  {
+    "server_version": "8.2.3",
+    "scenario": "db_backup",
+    "expected_columns": 2,
+    "expected_rows": 1,
+    "rest_status": 200,
+    "cli_rc": 0,
+    "cli_stderr": ""
+  },
+  {
+    "server_version": "8.2.3",
+    "scenario": "actlog_db_msgnos",
+    "expected_columns": 6,
+    "expected_rows": 3,
+    "rest_status": 200,
+    "cli_rc": 0,
+    "cli_stderr": ""
+  },
+  {
+    "server_version": "8.2.3",
+    "scenario": "status_actlogret",
+    "expected_columns": 2,
+    "expected_rows": 1,
+    "rest_status": 200,
+    "cli_rc": 0,
+    "cli_stderr": ""
+  },
+  {
+    "server_version": "8.2.3",
+    "scenario": "volhistory_db",
+    "expected_columns": 6,
+    "expected_rows": 3,
+    "rest_status": 200,
+    "cli_rc": 0,
+    "cli_stderr": ""
+  },
+  {
+    "server_version": "8.2.3",
+    "scenario": "stgpools",
+    "expected_columns": 4,
+    "expected_rows": 4,
+    "rest_status": 200,
+    "cli_rc": 0,
+    "cli_stderr": ""
+  }
+]

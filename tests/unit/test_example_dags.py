@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-pytest.importorskip("airflow.providers.common.compat.sdk", reason="Airflow is not installed")
+pytest.importorskip("airflow", reason="Airflow is not installed")
 
 import storage_protect_airflow_provider  # noqa: E402
 from storage_protect_airflow_provider.validation import validate_command  # noqa: E402

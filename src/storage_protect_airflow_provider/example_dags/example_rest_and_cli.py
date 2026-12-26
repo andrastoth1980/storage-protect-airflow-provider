@@ -15,8 +15,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from airflow.providers.common.compat.sdk import DAG, task
-
+from storage_protect_airflow_provider._compat import DAG, task
 from storage_protect_airflow_provider.operators.export import StorageProtectExportOperator
 from storage_protect_airflow_provider.operators.query import StorageProtectQueryOperator
 from storage_protect_airflow_provider.sensors.backup_freshness import (

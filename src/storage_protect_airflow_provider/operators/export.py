@@ -118,6 +118,28 @@ class StorageProtectExportOperator(BaseOperator):
         except OSError:
             self.log.warning("Could not remove the temporary file %s.", temporary)
 
+    def _open_private_temp(self, temporary: Path) -> IO[str]:
+        """Create the temporary export file exclusively with mode ``0600``."""
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            return os.fdopen(fd, "w", encoding="utf-8", newline="")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    @staticmethod
+    def _existing_regular_file_mode(target: Path) -> int | None:
+        """Return the ``rwx`` mode bits of an existing regular file, or None otherwise."""
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return st.st_mode & 0o777
+
     def execute(self, context: Any) -> dict[str, Any]:  # noqa: ARG002
         """Export the query and return ``output_path``, ``row_count`` and ``format``."""
         expected_columns = self._validate()
@@ -135,25 +157,28 @@ class StorageProtectExportOperator(BaseOperator):
         # Same directory, because os.replace is atomic only within one file system.
         temporary = target.with_name(f"{target.name}.tmp.{uuid.uuid4().hex}")
         output_path: str | None = str(target)
+        created = False
         try:
-            with (
-                fail_without_retry_on_auth_error(),
-                closing(rows),
-                temporary.open("x", encoding="utf-8", newline="") as file,
-            ):
-                if target.exists():
-                    # Replacing a file must not widen its access rights.
-                    temporary.chmod(stat.S_IMODE(target.stat().st_mode))
-                row_count = self._write_rows(file, rows)
-                file.flush()
-                os.fsync(file.fileno())
+            with fail_without_retry_on_auth_error(), closing(rows):
+                raw_file = self._open_private_temp(temporary)
+                created = True
+                with raw_file as file:
+                    row_count = self._write_rows(file, rows)
+                    file.flush()
+                    will_replace = not (row_count == 0 and self.empty_file_behavior == "skip")
+                    if will_replace and hasattr(os, "fchmod"):
+                        existing_mode = self._existing_regular_file_mode(target)
+                        if existing_mode is not None:
+                            os.fchmod(file.fileno(), existing_mode)
+                    os.fsync(file.fileno())
             if row_count == 0 and self.empty_file_behavior == "skip":
                 output_path = None
                 self._remove(temporary)
             else:
                 os.replace(temporary, target)
         except BaseException:
-            self._remove(temporary)
+            if created:
+                self._remove(temporary)
             raise
 
         self.log.info("Exported %d rows to %s.", row_count, output_path)

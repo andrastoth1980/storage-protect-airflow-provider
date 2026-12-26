@@ -44,6 +44,7 @@ Query = tuple[str, int]
 Steps = Generator[Query, CommandResult, EvalOutcome]
 
 _GRACE_POLL_SECONDS = 10.0
+CHECK_SCHEMA_VERSION = 1
 
 
 @dataclass
@@ -65,9 +66,9 @@ class Check:
         return None
 
     def to_dict(self) -> dict[str, Any]:
-        """Return the JSON representation, including state that must survive a restart."""
+        """Return the versioned JSON representation, including state for restarts."""
         values = {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
-        return {"kind": self.kind, **values}
+        return {"schema_version": CHECK_SCHEMA_VERSION, "kind": self.kind, **values}
 
 
 @dataclass
@@ -266,6 +267,12 @@ _CHECK_TYPES: dict[str, type[Check]] = {
 def check_from_dict(data: Mapping[str, Any]) -> Check:
     """Rebuild a check from ``Check.to_dict()``."""
     values = dict(data)
+    schema_version = values.pop("schema_version", 1)
+    if type(schema_version) is not int or schema_version != CHECK_SCHEMA_VERSION:
+        raise StorageProtectConfigError(
+            f"Unsupported check schema_version: {schema_version!r}; "
+            f"expected {CHECK_SCHEMA_VERSION}."
+        )
     check_type = _CHECK_TYPES.get(str(values.pop("kind", None)))
     if check_type is None:
         raise StorageProtectConfigError(f"Unknown check: {data.get('kind')!r}.")

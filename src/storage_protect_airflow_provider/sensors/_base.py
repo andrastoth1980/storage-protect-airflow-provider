@@ -199,7 +199,7 @@ class StorageProtectBaseSensor(BaseSensorOperator):
         if status == "success":
             self.log.info(message)
             return True
-        if status in ("failure", "unknown", "auth_error"):
+        if status in ("failure", "unknown", "auth_error", "uncertain_state"):
             raise self._fail(message)
         if status == "timeout":
             raise AirflowSensorTimeout(message)

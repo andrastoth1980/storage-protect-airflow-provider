@@ -1,0 +1,38 @@
+[
+  {
+    "server_version": "8.1.27",
+    "scenario": "nodes_missing",
+    "expected_columns": 2,
+    "expected_rows": 0,
+    "rest_status": 200,
+    "cli_rc": 11,
+    "cli_stderr": ""
+  },
+  {
+    "server_version": "8.1.27",
+    "scenario": "db_backup_null",
+    "expected_columns": 2,
+    "expected_rows": 1,
+    "rest_status": 200,
+    "cli_rc": 0,
+    "cli_stderr": ""
+  },
+  {
+    "server_version": "8.1.27",
+    "scenario": "status_actlogret",
+    "expected_columns": 2,
+    "expected_rows": 1,
+    "rest_status": 200,
+    "cli_rc": 0,
+    "cli_stderr": ""
+  },
+  {
+    "server_version": "8.1.27",
+    "scenario": "stgpools",
+    "expected_columns": 4,
+    "expected_rows": 4,
+    "rest_status": 200,
+    "cli_rc": 0,
+    "cli_stderr": ""
+  }
+]

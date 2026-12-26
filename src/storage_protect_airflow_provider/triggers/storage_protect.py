@@ -15,6 +15,7 @@ from storage_protect_airflow_provider.evaluators import EvalOutcome, EvalStatus
 from storage_protect_airflow_provider.exceptions import (
     StorageProtectAuthError,
     StorageProtectError,
+    StorageProtectUncertainStateError,
 )
 from storage_protect_airflow_provider.hooks.storage_protect import StorageProtectHook
 from storage_protect_airflow_provider.parsers.anr import is_transient_error
@@ -32,7 +33,12 @@ def _outcome_event(outcome: EvalOutcome) -> dict[str, Any]:
 
 
 def _error_event(exc: Exception) -> dict[str, Any]:
-    status = "auth_error" if isinstance(exc, StorageProtectAuthError) else "error"
+    if isinstance(exc, StorageProtectAuthError):
+        status = "auth_error"
+    elif isinstance(exc, StorageProtectUncertainStateError):
+        status = "uncertain_state"
+    else:
+        status = "error"
     return {
         "status": status,
         "error_type": type(exc).__name__,

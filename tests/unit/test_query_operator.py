@@ -6,10 +6,9 @@ from typing import Any
 
 import pytest
 
-pytest.importorskip("airflow.providers.common.compat.sdk", reason="Airflow is not installed")
+pytest.importorskip("airflow", reason="Airflow is not installed")
 
-from airflow.providers.common.compat.sdk import AirflowFailException  # noqa: E402
-
+from storage_protect_airflow_provider._compat import AirflowFailException  # noqa: E402
 from storage_protect_airflow_provider.exceptions import (  # noqa: E402
     StorageProtectAuthError,
     StorageProtectConfigError,

@@ -35,6 +35,8 @@ from storage_protect_airflow_provider.validation import parse_strict_bool, valid
 
 def _parse_verify_ssl(value: Any) -> bool | str:
     """Return a boolean, or the path of a CA bundle."""
+    if value is None or value == "":
+        return True
     if isinstance(value, str) and ("/" in value or "\\" in value or value.endswith(".pem")):
         return value
     return parse_strict_bool(value, default=True)
@@ -85,6 +87,14 @@ class StorageProtectHook(BaseHook):
             return {}
         if not isinstance(extra, dict):
             raise StorageProtectConfigError("The connection extra must be a JSON object.")
+        if (
+            "allow_write" in extra
+            and extra["allow_write"] is not None
+            and not isinstance(extra["allow_write"], bool)
+        ):
+            raise StorageProtectConfigError(
+                "Connection extra 'allow_write' must be a JSON boolean (true or false)."
+            )
         return extra
 
     def _get_extra(self) -> dict[str, Any]:
@@ -133,7 +143,7 @@ class StorageProtectHook(BaseHook):
             base_url=build_base_url(
                 conn.host or "",
                 conn.port,
-                # null means "not set": only an explicit false may send the password in clear text.
+                # null means "not set": only an explicit false sends the password in clear.
                 use_https=None if use_https is None else parse_strict_bool(use_https),
             ),
             username=conn.login or "",
@@ -150,6 +160,8 @@ class StorageProtectHook(BaseHook):
     def _build_cli_transport(self, extra: dict[str, Any]) -> DsmadmcCliTransport:
         conn = self._get_connection()
         timeout = extra.get("cli_timeout_seconds", DEFAULT_CLI_TIMEOUT_SECONDS)
+        if timeout == "":
+            timeout = DEFAULT_CLI_TIMEOUT_SECONDS
         return DsmadmcCliTransport(
             server_name=self._server_name(extra),
             admin_id=conn.login,
@@ -195,7 +207,10 @@ class StorageProtectHook(BaseHook):
         try:
             self.execute("QUERY STATUS")
         except Exception as exc:
-            return False, f"{type(exc).__name__}: {redacted_excerpt(str(exc))}"
+            known: tuple[str, ...] = ()
+            if self._connection is not None and getattr(self._connection, "password", None):
+                known = (str(self._connection.password),)
+            return False, f"{type(exc).__name__}: {redacted_excerpt(str(exc), known_secrets=known)}"
         return True, "Connection successful (QUERY STATUS)."
 
     @classmethod

@@ -172,7 +172,7 @@ class OperationsCenterRestTransport:
         except (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError) as exc:
             raise StorageProtectError(
                 f"Operations Center REST API request failed ({type(exc).__name__}): "
-                f"{redacted_excerpt(str(exc))}"
+                f"{redacted_excerpt(str(exc), known_secrets=(self.password,))}"
             ) from None  # the original text is not redacted
 
     def _command_path(self) -> str:
