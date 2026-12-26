@@ -571,7 +571,7 @@ def test_db_backup(server: FakeServer) -> None:
     assert _db().poke(CONTEXT) is True
     assert _db(max_age_hours=1.5).poke(CONTEXT) is False
     assert server.queries[0] == "select database_name,last_backup_date from db"
-    for options in ({"backup_type": "incr"}, {"max_age_hours": 0}, {"max_age_hours": "x"}):
+    for options in ({"backup_type": "invalid"}, {"max_age_hours": 0}, {"max_age_hours": "x"}):
         with pytest.raises(StorageProtectConfigError):
             _db(**options).poke(CONTEXT)
 

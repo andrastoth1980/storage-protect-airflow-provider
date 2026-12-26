@@ -26,10 +26,13 @@ _MAX_BACKOFF_SECONDS = 300.0
 
 
 def _outcome_event(outcome: EvalOutcome) -> dict[str, Any]:
-    return {
+    event: dict[str, Any] = {
         "status": outcome.status.value,
         "message": f"{outcome.reason} {dict(outcome.details) or ''}".strip(),
     }
+    if outcome.status is EvalStatus.SUCCESS and outcome.details:
+        event["details"] = dict(outcome.details)
+    return event
 
 
 def _error_event(exc: Exception) -> dict[str, Any]:

@@ -41,14 +41,42 @@ EVENT_COLUMNS = (
     "RESULT",
 )
 ASSOCIATION_COLUMNS = ("NODE_NAME",)
+AUDIT_ASSOCIATION_COLUMNS = ("NODE_NAME", "DOMAIN_NAME", "SCHEDULE_NAME")
+NODE_COLUMNS = ("NODE_NAME", "DOMAIN_NAME")
+# Trailing non-null FILESPACE_ID protects CLI -tab parsing when BACKUP_START/BACKUP_END are NULL.
+FILESPACE_COLUMNS = (
+    "NODE_NAME",
+    "FILESPACE_NAME",
+    "FILESPACE_TYPE",
+    "BACKUP_START",
+    "BACKUP_END",
+    "FILESPACE_ID",
+)
 # Include DATABASE_NAME so a NULL LAST_BACKUP_DATE on a fresh server produces "TSMDB1\t\n"
 # instead of a lone blank line "\n" under dsmadmc -dataonly=yes -tab.
 DB_BACKUP_COLUMNS = ("DATABASE_NAME", "LAST_BACKUP_DATE")
+DB_ACTLOG_COLUMNS = ("DATE_TIME", "MSGNO", "ORIGINATOR", "SERVERNAME", "PROCESS", "MESSAGE")
+STATUS_RETENTION_COLUMNS = ("SERVER_NAME", "ACTLOGRETENTION")
+ACTLOG_COVERAGE_COLUMNS = ("MIN_DATE_TIME", "ROW_COUNT")
 VM_BACKUP_COLUMNS = ("NODE_NAME", "FILESPACE_NAME", "HL_NAME", "BACKUP_DATE")
 
 # ANR0984I, and ANR0985I and ANR0986I.
 PROCESS_START_MSGNO = 984
 PROCESS_COMPLETION_MSGNOS = (985, 986)
+
+# ANR4550I (full), ANR4551I (incremental), ANR4558I (snapshot).
+DB_COMPLETION_MSGNOS: dict[str, tuple[int, ...]] = {
+    "full": (4550,),
+    "incr": (4551,),
+    "snapshot": (4558,),
+    "any": (4550, 4551, 4558),
+}
+
+# Conservative positive allowlist of OS filesystems where FILESPACES.BACKUP_END tracks
+# full-filespace incremental backups (API/TDP/VMWARE/NAS types return UNKNOWN).
+SUPPORTED_FILESPACE_TYPES = frozenset(
+    {"EXT2", "EXT3", "EXT4", "XFS", "BTRFS", "JFS", "JFS2", "NTFS", "REFS", "UFS", "ZFS"}
+)
 
 VM_FILESPACE_PREFIX = "VMFULL-"
 VM_RESTORE_POINT_HL_NAME = "\\FULL\\"
@@ -448,4 +476,507 @@ def evaluate_vm_freshness(
         return EvalOutcome(EvalStatus.SUCCESS, f"{vm_name} has a recent restore point.", details)
     return EvalOutcome(
         EvalStatus.WAIT, f"The restore points of {vm_name} are too old or in the future.", details
+    )
+
+
+@dataclass(frozen=True)
+class FilespaceAssessment:
+    """Per-filespace (or synthetic missing-node) freshness evaluation shared by sensor & audit."""
+
+    node_name: str
+    filespace_name: str | None
+    filespace_id: int | None
+    filespace_type: str | None
+    classification: str
+    reason_code: str
+    backup_start_utc: str | None
+    backup_end_utc: str | None
+    age_seconds: float | None
+
+
+_FILESPACE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def validate_filespaces_arg(
+    filespaces: Sequence[str] | None, *, unsupported_filespace_behavior: str = "unknown"
+) -> list[str] | None:
+    """Validate explicit filespace names and ``unsupported_filespace_behavior``."""
+    if unsupported_filespace_behavior not in ("unknown", "ignore"):
+        raise StorageProtectConfigError(
+            "unsupported_filespace_behavior must be 'unknown' or 'ignore'."
+        )
+    if filespaces is None:
+        return None
+    if isinstance(filespaces, str) or not filespaces:
+        raise StorageProtectConfigError("filespaces must be None or a non-empty list of names.")
+    if unsupported_filespace_behavior == "ignore":
+        raise StorageProtectConfigError(
+            "unsupported_filespace_behavior='ignore' is only allowed when filespaces=None."
+        )
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for name in filespaces:
+        if not isinstance(name, str) or not name or _FILESPACE_CONTROL_RE.search(name):
+            raise StorageProtectConfigError(f"Invalid filespace name: {name!r}.")
+        if name in seen:
+            raise StorageProtectConfigError(f"Duplicate filespace name: {name!r}.")
+        seen.add(name)
+        cleaned.append(name)
+    return cleaned
+
+
+def _parse_both_folds(
+    value: Any, server_timezone: str | None
+) -> tuple[datetime | None, datetime | None]:
+    t0 = parse_server_timestamp(value, server_timezone, fold=0)
+    t1 = parse_server_timestamp(value, server_timezone, fold=1)
+    return t0, t1
+
+
+def _assess_single_filespace(
+    node: str,
+    fs_name: str,
+    fs_id: int | None,
+    fs_type: str | None,
+    raw_start: Any,
+    raw_end: Any,
+    *,
+    now_utc: datetime,
+    max_age: timedelta,
+    server_timezone: str | None,
+) -> FilespaceAssessment:
+    norm_type = (fs_type or "").strip().upper()
+    if not norm_type or norm_type not in SUPPORTED_FILESPACE_TYPES:
+        return FilespaceAssessment(
+            node_name=node,
+            filespace_name=fs_name,
+            filespace_id=fs_id,
+            filespace_type=fs_type or None,
+            classification="unknown",
+            reason_code="unsupported_type",
+            backup_start_utc=None,
+            backup_end_utc=None,
+            age_seconds=None,
+        )
+
+    start0, start1 = _parse_both_folds(raw_start, server_timezone)
+    end0, end1 = _parse_both_folds(raw_end, server_timezone)
+
+    def _classify_pair(s: datetime | None, e: datetime | None) -> tuple[str, str, float | None]:
+        if (s is not None and s > now_utc) or (e is not None and e > now_utc):
+            return ("unknown", "future_timestamp", None)
+        if s is None and e is None:
+            return ("no_backup", "no_backup", None)
+        if e is None:
+            return ("unknown", "unfinished_backup", None)
+        age = (now_utc - e).total_seconds()
+        if s is not None and s > e:
+            return ("unknown", "unfinished_backup", age)
+        if age <= max_age.total_seconds():
+            return ("healthy", "healthy", age)
+        return ("stale", "stale", age)
+
+    c0, r0, age0 = _classify_pair(start0, end0)
+    outcomes = {_classify_pair(s, e)[:2] for s in (start0, start1) for e in (end0, end1)}
+    if len(outcomes) > 1:
+        return FilespaceAssessment(
+            node_name=node,
+            filespace_name=fs_name,
+            filespace_id=fs_id,
+            filespace_type=norm_type,
+            classification="unknown",
+            reason_code="dst_ambiguous",
+            backup_start_utc=start0.isoformat() if start0 else None,
+            backup_end_utc=end0.isoformat() if end0 else None,
+            age_seconds=age0,
+        )
+    return FilespaceAssessment(
+        node_name=node,
+        filespace_name=fs_name,
+        filespace_id=fs_id,
+        filespace_type=norm_type,
+        classification=c0,
+        reason_code=r0,
+        backup_start_utc=start0.isoformat() if start0 else None,
+        backup_end_utc=end0.isoformat() if end0 else None,
+        age_seconds=age0,
+    )
+
+
+def assess_node_freshness(
+    node_records: Sequence[Mapping[str, Any]],
+    filespace_records: Sequence[Mapping[str, Any]],
+    *,
+    node_name: str,
+    filespaces: Sequence[str] | None,
+    now: datetime,
+    max_age: timedelta,
+    server_timezone: str | None = None,
+    unsupported_filespace_behavior: str = "unknown",
+) -> tuple[list[FilespaceAssessment], int]:
+    """Assess filespace backup freshness for one node; returns ``(assessments, ignored_count)``."""
+    validate_max_age(max_age)
+    wanted_spaces = validate_filespaces_arg(
+        filespaces, unsupported_filespace_behavior=unsupported_filespace_behavior
+    )
+    now_utc = to_utc(now, None)
+    node = _required_name(node_name, "node_name")
+
+    node_exists = any(_name(r["NODE_NAME"]) == node for r in node_records)
+    node_spaces = [r for r in filespace_records if _name(r["NODE_NAME"]) == node]
+
+    if not node_exists:
+        if node_spaces:
+            return (
+                [
+                    FilespaceAssessment(
+                        node_name=node,
+                        filespace_name=None,
+                        filespace_id=None,
+                        filespace_type=None,
+                        classification="unknown",
+                        reason_code="inconsistent_inventory",
+                        backup_start_utc=None,
+                        backup_end_utc=None,
+                        age_seconds=None,
+                    )
+                ],
+                0,
+            )
+        return (
+            [
+                FilespaceAssessment(
+                    node_name=node,
+                    filespace_name=None,
+                    filespace_id=None,
+                    filespace_type=None,
+                    classification="missing_node",
+                    reason_code="missing_node",
+                    backup_start_utc=None,
+                    backup_end_utc=None,
+                    age_seconds=None,
+                )
+            ],
+            0,
+        )
+
+    # Group filespace records by exact (case-sensitive) FILESPACE_NAME.
+    by_name: dict[str, list[Mapping[str, Any]]] = {}
+    for row in node_spaces:
+        raw_fs_name = row["FILESPACE_NAME"]
+        fs_name = "" if raw_fs_name is None else str(raw_fs_name)
+        by_name.setdefault(fs_name, []).append(row)
+
+    target_names = list(wanted_spaces) if wanted_spaces is not None else sorted(by_name.keys())
+    if not target_names:
+        return (
+            [
+                FilespaceAssessment(
+                    node_name=node,
+                    filespace_name=None,
+                    filespace_id=None,
+                    filespace_type=None,
+                    classification="missing_filespace",
+                    reason_code="no_filespaces",
+                    backup_start_utc=None,
+                    backup_end_utc=None,
+                    age_seconds=None,
+                )
+            ],
+            0,
+        )
+
+    assessments: list[FilespaceAssessment] = []
+    ignored_count = 0
+    for fs_name in target_names:
+        matching = by_name.get(fs_name)
+        if not matching:
+            assessments.append(
+                FilespaceAssessment(
+                    node_name=node,
+                    filespace_name=fs_name,
+                    filespace_id=None,
+                    filespace_type=None,
+                    classification="missing_filespace",
+                    reason_code="missing_filespace",
+                    backup_start_utc=None,
+                    backup_end_utc=None,
+                    age_seconds=None,
+                )
+            )
+            continue
+        ids = {_optional_int(r["FILESPACE_ID"], "FILESPACE_ID") for r in matching}
+        if len(matching) > 1 or len(ids) > 1:
+            assessments.append(
+                FilespaceAssessment(
+                    node_name=node,
+                    filespace_name=fs_name,
+                    filespace_id=None,
+                    filespace_type=None,
+                    classification="unknown",
+                    reason_code="ambiguous_filespace",
+                    backup_start_utc=None,
+                    backup_end_utc=None,
+                    age_seconds=None,
+                )
+            )
+            continue
+        row = matching[0]
+        fs_id = _optional_int(row["FILESPACE_ID"], "FILESPACE_ID")
+        raw_type = None if row["FILESPACE_TYPE"] is None else str(row["FILESPACE_TYPE"]).strip()
+        norm_type = (raw_type or "").upper()
+        if (
+            unsupported_filespace_behavior == "ignore"
+            and wanted_spaces is None
+            and (not norm_type or norm_type not in SUPPORTED_FILESPACE_TYPES)
+        ):
+            ignored_count += 1
+            continue
+        assessments.append(
+            _assess_single_filespace(
+                node,
+                fs_name,
+                fs_id,
+                raw_type,
+                row["BACKUP_START"],
+                row["BACKUP_END"],
+                now_utc=now_utc,
+                max_age=max_age,
+                server_timezone=server_timezone,
+            )
+        )
+
+    if not assessments:
+        return (
+            [
+                FilespaceAssessment(
+                    node_name=node,
+                    filespace_name=None,
+                    filespace_id=None,
+                    filespace_type=None,
+                    classification="unknown",
+                    reason_code="no_supported_filespaces",
+                    backup_start_utc=None,
+                    backup_end_utc=None,
+                    age_seconds=None,
+                )
+            ],
+            ignored_count,
+        )
+    return assessments, ignored_count
+
+
+def _assessment_to_sensor_status(item: FilespaceAssessment) -> EvalStatus:
+    if item.reason_code == "missing_node":
+        return EvalStatus.FAILURE
+    if item.reason_code in (
+        "inconsistent_inventory",
+        "ambiguous_filespace",
+        "unsupported_type",
+        "no_supported_filespaces",
+        "future_timestamp",
+        "dst_ambiguous",
+    ):
+        return EvalStatus.UNKNOWN
+    if item.reason_code in (
+        "no_filespaces",
+        "missing_filespace",
+        "no_backup",
+        "unfinished_backup",
+        "stale",
+    ):
+        return EvalStatus.WAIT
+    if item.reason_code == "healthy":
+        return EvalStatus.SUCCESS
+    return EvalStatus.UNKNOWN
+
+
+def evaluate_node_freshness(
+    nodes: CommandResult,
+    spaces: CommandResult,
+    *,
+    node_name: str,
+    filespaces: Sequence[str] | None,
+    now: datetime,
+    max_age: timedelta,
+    server_timezone: str | None = None,
+    unsupported_filespace_behavior: str = "unknown",
+) -> EvalOutcome:
+    """Evaluate regular OS filespace backup freshness for one Storage Protect node."""
+    node_records = _records(nodes, NODE_COLUMNS)
+    space_records = _records(spaces, FILESPACE_COLUMNS)
+    now_utc = to_utc(now, None)
+    node = _required_name(node_name, "node_name")
+
+    assessments, ignored_count = assess_node_freshness(
+        node_records,
+        space_records,
+        node_name=node,
+        filespaces=filespaces,
+        now=now_utc,
+        max_age=max_age,
+        server_timezone=server_timezone,
+        unsupported_filespace_behavior=unsupported_filespace_behavior,
+    )
+    statuses = [_assessment_to_sensor_status(item) for item in assessments]
+    backup_ends = [item.backup_end_utc for item in assessments if item.backup_end_utc is not None]
+    details: dict[str, Any] = {
+        "schema_version": 1,
+        "check": "node_freshness",
+        "node_name": node,
+        "scope": "explicit" if filespaces is not None else "all",
+        "checked_filespaces": len(assessments),
+        "ignored_filespaces": ignored_count,
+        "max_age_seconds": max_age.total_seconds(),
+        "oldest_backup_end_utc": min(backup_ends) if backup_ends else None,
+        "newest_backup_end_utc": max(backup_ends) if backup_ends else None,
+        "evaluated_at_utc": now_utc.isoformat(),
+    }
+    reasons = sorted({item.reason_code for item in assessments if item.reason_code != "healthy"})
+    if reasons:
+        details["reasons"] = reasons
+
+    # Precedence: FAILURE > UNKNOWN > WAIT > SUCCESS.
+    if EvalStatus.FAILURE in statuses:
+        return EvalOutcome(EvalStatus.FAILURE, f"Node {node} does not exist.", details)
+    if EvalStatus.UNKNOWN in statuses:
+        return EvalOutcome(
+            EvalStatus.UNKNOWN,
+            f"Backup freshness of node {node} cannot be determined ({', '.join(reasons)}).",
+            details,
+        )
+    if EvalStatus.WAIT in statuses:
+        return EvalOutcome(
+            EvalStatus.WAIT,
+            f"Node {node} does not have fresh backups on all required filespaces "
+            f"({', '.join(reasons)}).",
+            details,
+        )
+    return EvalOutcome(
+        EvalStatus.SUCCESS, f"All checked filespaces of node {node} have recent backups.", details
+    )
+
+
+def evaluate_db_backup_actlog(
+    actlog: CommandResult,
+    status_retention: CommandResult | None,
+    actlog_coverage: CommandResult | None,
+    *,
+    now: datetime,
+    max_age: timedelta,
+    backup_type: str,
+    server_timezone: str | None = None,
+) -> EvalOutcome:
+    """Evaluate type-specific DB backup completion from ``ACTLOG`` with retention proof.
+
+    Checks ``ANR4550I`` (full), ``ANR4551I`` (incr), ``ANR4558I`` (snapshot), or any of them.
+    Local server messages have ``ORIGINATOR='SERVER'`` and ``SERVERNAME`` empty/NULL.
+    When no completion is found, verifies ``STATUS.ACTLOGRETENTION`` and the earliest
+    ``ACTLOG`` timestamp: if the activity log does not cover the full ``max_age`` window,
+    returns ``UNKNOWN`` instead of a misleading ``WAIT``.
+    """
+    if not isinstance(backup_type, str) or backup_type not in DB_COMPLETION_MSGNOS:
+        raise StorageProtectConfigError(
+            f"Unsupported backup_type {backup_type!r}; choose 'full', 'incr', 'snapshot' or 'any'."
+        )
+    validate_max_age(max_age)
+    now_utc = to_utc(now, None)
+    wanted_msgnos = DB_COMPLETION_MSGNOS[backup_type]
+
+    matches: list[tuple[datetime, int, int | None]] = []
+    ambiguous_dst = False
+    for row in _records(actlog, DB_ACTLOG_COLUMNS):
+        msgno = _optional_int(row["MSGNO"], "MSGNO")
+        if msgno not in wanted_msgnos:
+            continue
+        if _name(row["ORIGINATOR"]) != "SERVER":
+            continue
+        # Local server messages have SERVERNAME=NULL; forwarded remote events carry a server name.
+        if _name(row["SERVERNAME"]) != "":
+            continue
+        t0, t1 = _parse_both_folds(row["DATE_TIME"], server_timezone)
+        if t0 is None or t1 is None:
+            raise StorageProtectProtocolError("DB backup ACTLOG completion row has no DATE_TIME.")
+        in0 = is_within_max_age(t0, now_utc, max_age)
+        in1 = is_within_max_age(t1, now_utc, max_age)
+        if in0 != in1:
+            ambiguous_dst = True
+            continue
+        if in0:
+            proc_id = _optional_int(row["PROCESS"], "PROCESS")
+            matches.append((t0, msgno, proc_id))
+
+    if matches:
+        newest_dt, newest_msgno, newest_proc = max(matches, key=lambda item: item[0])
+        return EvalOutcome(
+            EvalStatus.SUCCESS,
+            f"Recent {backup_type} database backup completed (ANR{newest_msgno}I).",
+            {
+                "schema_version": 1,
+                "check": "db_backup",
+                "backup_type": backup_type,
+                "completed_at_utc": newest_dt.isoformat(),
+                "msgno": newest_msgno,
+                "process_id": newest_proc,
+            },
+        )
+
+    if ambiguous_dst:
+        return EvalOutcome(
+            EvalStatus.UNKNOWN,
+            f"Daylight saving time makes a {backup_type} DB backup timestamp ambiguous.",
+            {"backup_type": backup_type},
+        )
+
+    # Negative result: verify that ACTLOG actually covers the full max_age window.
+    retention_days: int | None = None
+    if status_retention is not None:
+        status_rows = _records(status_retention, STATUS_RETENTION_COLUMNS)
+        if len(status_rows) != 1:
+            raise StorageProtectProtocolError(
+                f"STATUS returned {len(status_rows)} rows, expected exactly one."
+            )
+        retention_days = _optional_int(status_rows[0]["ACTLOGRETENTION"], "ACTLOGRETENTION")
+
+    earliest0: datetime | None = None
+    earliest1: datetime | None = None
+    if actlog_coverage is not None:
+        if len(actlog_coverage.rows) != 1 or len(actlog_coverage.rows[0]) != 2:
+            raise StorageProtectProtocolError(
+                "ACTLOG coverage query must return exactly one row with two columns."
+            )
+        earliest0, earliest1 = _parse_both_folds(actlog_coverage.rows[0][0], server_timezone)
+
+    window_start = now_utc - max_age
+    cov_details: dict[str, Any] = {
+        "backup_type": backup_type,
+        "max_age_seconds": max_age.total_seconds(),
+        "actlog_retention_days": retention_days,
+        "earliest_actlog_utc": earliest1.isoformat() if earliest1 else None,
+    }
+
+    if retention_days is None or retention_days * 86400 < max_age.total_seconds():
+        return EvalOutcome(
+            EvalStatus.UNKNOWN,
+            f"No {backup_type} DB backup found, and ACTLOG retention ({retention_days} days) "
+            "is shorter than max_age_hours.",
+            cov_details,
+        )
+    if (
+        earliest0 is None
+        or earliest1 is None
+        or earliest0 > window_start
+        or earliest1 > window_start
+    ):
+        return EvalOutcome(
+            EvalStatus.UNKNOWN,
+            f"No {backup_type} DB backup found, and actual ACTLOG history does not cover "
+            "the full max_age_hours window.",
+            cov_details,
+        )
+
+    return EvalOutcome(
+        EvalStatus.WAIT,
+        f"No recent {backup_type} database backup completion found in ACTLOG.",
+        cov_details,
     )

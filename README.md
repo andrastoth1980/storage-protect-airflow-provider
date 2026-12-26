@@ -30,11 +30,13 @@ Independent, **read-only** provider for Apache Airflow® that queries and monito
 | `StorageProtectHook` | Runs `SELECT` and `QUERY` commands through the REST API or `dsmadmc` |
 | `StorageProtectQueryOperator` | Returns the rows of a short query as XCom |
 | `StorageProtectExportOperator` | Streams a large `SELECT` to a CSV or JSON Lines file (`dsmadmc` only) |
+| `StorageProtectCoverageAuditOperator` | Audits backup freshness and optional schedule membership for an expected set of nodes (adaptive `IN` batches + optional atomic report) |
 | `StorageProtectProcessSensor` | Waits for a background process and checks its closing message (`ANR0985I` / `ANR0986I`) |
 | `StorageProtectEventSensor` | Waits until a client schedule has completed on every expected node |
-| `StorageProtectDbBackupSensor` | Waits for a recent database backup via `DB.LAST_BACKUP_DATE` (updated by both **full** and **incremental** DB backups, not `DBSNAPSHOT`) |
+| `StorageProtectDbBackupSensor` | Waits for a recent database backup (`DB.LAST_BACKUP_DATE` or type-specific `ACTLOG` `full` / `incr` / `snapshot` / `any` with retention proof) |
+| `StorageProtectNodeBackupFreshnessSensor` | Waits for recent full-filespace incremental backups on regular OS filesystems of a node |
 | `StorageProtectBackupFreshnessSensor` | Waits for a recent restore point of a VMware VM |
-| `StorageProtectSensorTrigger` | Async trigger behind `deferrable=True` of the four sensors |
+| `StorageProtectSensorTrigger` | Async trigger behind `deferrable=True` of the sensors |
 
 Version 0.1 is read-only: it rejects every command other than `SELECT` and `QUERY` before sending
 it. This filter is not a security boundary, so always use an administrator without privilege classes
@@ -107,6 +109,11 @@ redirect its output to a file, even inside quotes.
 ## Connection
 
 Connection type: `ibm_storage_protect`. The default connection ID is `storage_protect_default`.
+Five non-boolean fields (`transport`, `server_timezone`, `api_version`, `dsmadmc_path`, `optfile`)
+are exposed as dedicated Connection UI form fields in Airflow 2.11–3.4 (via WTForms on Airflow
+2.11–3.1 and declarative `conn-fields` on Airflow 3.2+). Security-sensitive options (`verify_ssl`,
+`use_https`, `allow_write`) and `cli_timeout_seconds` stay in Extra JSON so an untouched UI
+checkbox can never disable TLS or HTTPS.
 
 | Field | Meaning |
 | --- | --- |
@@ -308,11 +315,12 @@ window. The VM sensor finds a restore point, but it cannot prove that the VM can
   transport; the sensor then runs in its synchronous mode and logs a warning.
 - **`grace_seconds` without `deferrable=True`** occupies the worker for up to that time, also in
   `reschedule` mode.
-- **Database backups (`StorageProtectDbBackupSensor`):** v0.1 checks `DB.LAST_BACKUP_DATE`, which
-  IBM Storage Protect updates on both **full** and **incremental** database backups (and does not
-  update on `DBSNAPSHOT`). If you strictly require a full-only check rather than full-or-incremental,
-  verify `ANR4550I` in `ACTLOG` (planned for v0.2). VM names with spaces or special characters are
-  not supported.
+- **Database backups (`StorageProtectDbBackupSensor`):** by default (`backup_type="full"`,
+  `use_actlog=False`), the sensor queries `DB.LAST_BACKUP_DATE`, which IBM Storage Protect updates
+  on both **full** and **incremental** database backups (not `DBSNAPSHOT`). Set `use_actlog=True`
+  (or `backup_type="incr" | "snapshot" | "any"`) for strict type-specific `ACTLOG` verification
+  (`ANR4550I`/`ANR4551I`/`ANR4558I`) with retention coverage checking (requires `server_timezone`).
+  VM names with spaces or special characters are not supported.
 - **Invalid UTF-8 in `dsmadmc` output:** invalid byte sequences are replaced with the Unicode
   replacement character (`U+FFFD`) and a warning is logged instead of aborting the whole export, so
   legacy non-UTF-8 file names do not fail a bulk table export. Original raw bytes of those invalid

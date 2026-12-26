@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from datetime import timedelta
 from typing import Any
 
@@ -100,6 +101,22 @@ class StorageProtectBaseSensor(BaseSensorOperator):
             )
         return AirflowFailException(message)
 
+    def _publish_outlet_metadata(self, context: Any, details: Any) -> None:
+        """Attach JSON-safe check metadata to declared Airflow Asset/Dataset outlets."""
+        if not details or not isinstance(details, Mapping):
+            return
+        if not isinstance(context, Mapping):
+            return
+        outlet_events = context.get("outlet_events")
+        outlets = getattr(self, "outlets", None) or ()
+        if outlet_events is None or not outlets:
+            return
+        for outlet in outlets:
+            try:
+                outlet_events[outlet].extra = dict(details)
+            except (KeyError, TypeError, AttributeError):
+                continue
+
     def _run_check(self, hook: StorageProtectHook, context: Any, *, wait: bool) -> bool:
         """Evaluate the check; with ``wait`` also sit out its short delays."""
         try:
@@ -119,6 +136,7 @@ class StorageProtectBaseSensor(BaseSensorOperator):
             raise self._fail(str(exc)) from exc
         self.log.info("%s: %s %s", outcome.status.name, outcome.reason, dict(outcome.details))
         if outcome.status is EvalStatus.SUCCESS:
+            self._publish_outlet_metadata(context, dict(outcome.details))
             return True
         if outcome.status is EvalStatus.WAIT:
             return False
@@ -191,13 +209,14 @@ class StorageProtectBaseSensor(BaseSensorOperator):
         )
         return False  # not reached: defer() raises
 
-    def execute_complete(self, context: Any, event: dict[str, Any] | None = None) -> bool:  # noqa: ARG002
+    def execute_complete(self, context: Any, event: dict[str, Any] | None = None) -> bool:
         """Turn the event of the trigger into the result of the task."""
         event = event or {}
         status = event.get("status")
         message = str(event.get("message") or f"Unexpected trigger event: {event!r}")
         if status == "success":
             self.log.info(message)
+            self._publish_outlet_metadata(context, event.get("details"))
             return True
         if status in ("failure", "unknown", "auth_error", "uncertain_state"):
             raise self._fail(message)

@@ -12,6 +12,12 @@ from storage_protect_airflow_provider._compat import (
     get_async_connection,
     get_async_extra_dejson,
 )
+from storage_protect_airflow_provider._connection_ui import (
+    CONN_FIELDS,
+    CONNECTION_TYPE,
+    HOOK_NAME,
+    build_hook_ui_field_behaviour,
+)
 from storage_protect_airflow_provider.exceptions import StorageProtectConfigError
 from storage_protect_airflow_provider.hooks.transports.base import (
     StorageProtectTransport,
@@ -42,8 +48,35 @@ def _parse_verify_ssl(value: Any) -> bool | str:
     return parse_strict_bool(value, default=True)
 
 
-def _optional_text(extra: dict[str, Any], key: str) -> str | None:
-    value = extra.get(key)
+def _extra_value(extra: dict[str, Any], key: str, *, case_insensitive: bool = False) -> Any:
+    """Read ``key`` or Airflow's UI-prefixed ``extra__ibm_storage_protect__<key>``."""
+    prefixed = f"extra__{CONNECTION_TYPE}__{key}"
+    has_plain = key in extra and extra[key] not in (None, "")
+    has_prefixed = prefixed in extra and extra[prefixed] not in (None, "")
+    if has_plain and has_prefixed:
+        plain_val, pref_val = extra[key], extra[prefixed]
+        same = (
+            plain_val.strip().lower() == pref_val.strip().lower()
+            if case_insensitive and isinstance(plain_val, str) and isinstance(pref_val, str)
+            else plain_val == pref_val
+        )
+        if not same:
+            raise StorageProtectConfigError(
+                f"Conflicting connection extra values for {key!r} and {prefixed!r}."
+            )
+    if has_plain:
+        return extra[key]
+    if has_prefixed:
+        return extra[prefixed]
+    if key in extra:
+        return extra[key]
+    return extra.get(prefixed)
+
+
+def _optional_text(
+    extra: dict[str, Any], key: str, *, case_insensitive: bool = False
+) -> str | None:
+    value = _extra_value(extra, key, case_insensitive=case_insensitive)
     if value is None or value == "":
         return None
     if not isinstance(value, str):
@@ -60,8 +93,8 @@ class StorageProtectHook(BaseHook):
 
     conn_name_attr = "storage_protect_conn_id"
     default_conn_name = "storage_protect_default"
-    conn_type = "ibm_storage_protect"
-    hook_name = "IBM Storage Protect"
+    conn_type = CONNECTION_TYPE
+    hook_name = HOOK_NAME
 
     def __init__(
         self,
@@ -116,8 +149,14 @@ class StorageProtectHook(BaseHook):
     def get_transport_name(self) -> str:
         """Return ``"rest"`` or ``"dsmadmc"``, as selected by the override or the connection."""
         name = (
-            self.transport_override or _optional_text(self._get_extra(), "transport") or "rest"
-        ).lower()
+            (
+                self.transport_override
+                or _optional_text(self._get_extra(), "transport", case_insensitive=True)
+                or "rest"
+            )
+            .strip()
+            .lower()
+        )
         if name not in ("rest", "dsmadmc"):
             raise StorageProtectConfigError(
                 f"Unsupported transport {name!r}; choose 'rest' or 'dsmadmc'."
@@ -215,26 +254,36 @@ class StorageProtectHook(BaseHook):
 
     @classmethod
     def get_connection_form_widgets(cls) -> dict[str, Any]:
-        """Return optional Airflow UI connection form widgets (none in v0.1)."""
-        return {}
+        """Return Airflow 2.11–3.1 connection UI form widgets (optional WTForms dependency).
+
+        Airflow 3.2+ reads the equivalent declarative ``conn-fields`` metadata directly from
+        ``get_provider_info()`` without requiring Flask-AppBuilder or WTForms.
+        """
+        try:
+            from flask_appbuilder.fieldwidgets import BS3TextFieldWidget
+            from wtforms import StringField
+            from wtforms.validators import AnyOf, Optional
+        except ImportError:
+            return {}
+
+        widgets: dict[str, Any] = {}
+        for field_name, spec in CONN_FIELDS.items():
+            schema = spec["schema"]
+            validators: list[Any] = [Optional()]
+            if "enum" in schema:
+                allowed = [v for v in schema["enum"] if v is not None]
+                validators.append(AnyOf(allowed))
+            field_kwargs: dict[str, Any] = {
+                "widget": BS3TextFieldWidget(),
+                "description": spec.get("description", ""),
+                "validators": validators,
+            }
+            if "default" in schema:
+                field_kwargs["default"] = schema["default"]
+            widgets[field_name] = StringField(spec["label"], **field_kwargs)
+        return widgets
 
     @classmethod
     def get_ui_field_behaviour(cls) -> dict[str, Any]:
         """Customize Airflow Connection UI field labels."""
-        return {
-            "hidden_fields": [],
-            "relabeling": {
-                "host": "Operations Center Host / URL",
-                "schema": "Storage Protect Server Name",
-                "login": "Admin ID",
-            },
-            "placeholders": {
-                "port": "11090",
-                "schema": "SP_EXAMPLE_01",
-                "extra": (
-                    '{"transport": "rest", "verify_ssl": true, '
-                    '"request_timeout_seconds": 210, "cli_timeout_seconds": 3600, '
-                    '"server_timezone": "Europe/Berlin"}'
-                ),
-            },
-        }
+        return build_hook_ui_field_behaviour()

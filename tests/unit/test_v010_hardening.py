@@ -96,7 +96,7 @@ def test_check_from_dict_accepts_legacy_versionless_payload() -> None:
     assert rebuilt.max_age_seconds == 3600.0
 
 
-@pytest.mark.parametrize("bad_version", [0, 2, 1.0, "1", True, False, None])
+@pytest.mark.parametrize("bad_version", [0, 3, 1.0, "1", True, False, None])
 def test_check_from_dict_rejects_unsupported_schema_version(bad_version: Any) -> None:
     payload = {
         "schema_version": bad_version,
@@ -106,6 +106,18 @@ def test_check_from_dict_rejects_unsupported_schema_version(bad_version: Any) ->
     }
     with pytest.raises(StorageProtectConfigError, match="schema_version"):
         checks.check_from_dict(payload)
+    # schema_version=2 is reserved for DbBackupCheck ACTLOG checks only.
+    with pytest.raises(StorageProtectConfigError, match="schema_version"):
+        checks.check_from_dict(
+            {
+                "schema_version": 2,
+                "kind": "vm_freshness",
+                "proxy_node": "DC01",
+                "vm_name": "VM01",
+                "max_age_seconds": 3600.0,
+                "server_timezone": None,
+            }
+        )
 
 
 # ---------------------------------------------------------------------------

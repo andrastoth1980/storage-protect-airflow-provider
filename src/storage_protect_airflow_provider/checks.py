@@ -18,18 +18,25 @@ from typing import Any, ClassVar
 
 from storage_protect_airflow_provider.evaluators import (
     ACTLOG_COLUMNS,
+    DB_ACTLOG_COLUMNS,
     DB_BACKUP_COLUMNS,
+    DB_COMPLETION_MSGNOS,
     EVENT_COLUMNS,
+    FILESPACE_COLUMNS,
+    NODE_COLUMNS,
     PROCESS_COLUMNS,
     PROCESS_COMPLETION_MSGNOS,
     PROCESS_START_MSGNO,
+    STATUS_RETENTION_COLUMNS,
     VM_BACKUP_COLUMNS,
     VM_FILESPACE_PREFIX,
     VM_RESTORE_POINT_HL_NAME,
     EvalOutcome,
     EvalStatus,
     evaluate_db_backup,
+    evaluate_db_backup_actlog,
     evaluate_event,
+    evaluate_node_freshness,
     evaluate_process,
     evaluate_vm_freshness,
     is_process_running,
@@ -38,6 +45,7 @@ from storage_protect_airflow_provider.exceptions import StorageProtectConfigErro
 from storage_protect_airflow_provider.result import CommandResult
 from storage_protect_airflow_provider.sql import build_select, time_lower_bound, time_upper_bound
 from storage_protect_airflow_provider.time_window import TimeWindow
+from storage_protect_airflow_provider.validation import validate_identifier
 
 # SQL text and number of selected columns.
 Query = tuple[str, int]
@@ -206,20 +214,124 @@ class EventCheck(Check):
 
 @dataclass
 class DbBackupCheck(Check):
-    """Age of the last full database backup."""
+    """Age of the last database backup (``DB`` table or type-specific ``ACTLOG``)."""
 
     kind: ClassVar[str] = "db_backup"
 
     max_age_seconds: float
     server_timezone: str | None
+    backup_type: str = "full"
+    use_actlog: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        # Keep v1 wire format for default full DB.LAST_BACKUP_DATE checks (rolling upgrade safe).
+        if self.backup_type == "full" and not self.use_actlog:
+            return {
+                "schema_version": 1,
+                "kind": self.kind,
+                "max_age_seconds": self.max_age_seconds,
+                "server_timezone": self.server_timezone,
+            }
+        return {
+            "schema_version": 2,
+            "kind": self.kind,
+            "max_age_seconds": self.max_age_seconds,
+            "server_timezone": self.server_timezone,
+            "backup_type": self.backup_type,
+            "use_actlog": self.use_actlog,
+        }
 
     def steps(self) -> Steps:
-        database = yield build_select(DB_BACKUP_COLUMNS, "db"), len(DB_BACKUP_COLUMNS)
-        return evaluate_db_backup(
-            database,
+        if not isinstance(self.backup_type, str) or self.backup_type not in DB_COMPLETION_MSGNOS:
+            raise StorageProtectConfigError(
+                f"Unsupported backup_type {self.backup_type!r}; "
+                "choose 'full', 'incr', 'snapshot' or 'any'."
+            )
+        if not isinstance(self.use_actlog, bool):
+            raise StorageProtectConfigError("use_actlog must be a boolean.")
+        max_age = timedelta(seconds=self.max_age_seconds)
+        if self.backup_type == "full" and not self.use_actlog:
+            database = yield build_select(DB_BACKUP_COLUMNS, "db"), len(DB_BACKUP_COLUMNS)
+            return evaluate_db_backup(
+                database,
+                now=datetime.now(UTC),
+                max_age=max_age,
+                server_timezone=self.server_timezone,
+            )
+
+        query_now = datetime.now(UTC)
+        msgnos = ",".join(map(str, DB_COMPLETION_MSGNOS[self.backup_type]))
+        actlog_sql = build_select(
+            DB_ACTLOG_COLUMNS,
+            "actlog",
+            [
+                time_lower_bound("date_time", query_now - max_age, self.server_timezone),
+                f"msgno in ({msgnos})",
+                "originator='SERVER'",
+            ],
+        )
+        actlog = yield actlog_sql, len(DB_ACTLOG_COLUMNS)
+        # Fast path: if a valid completion is already present, skip retention queries.
+        preliminary = evaluate_db_backup_actlog(
+            actlog,
+            None,
+            None,
+            now=datetime.now(UTC),
+            max_age=max_age,
+            backup_type=self.backup_type,
+            server_timezone=self.server_timezone,
+        )
+        if preliminary.status is EvalStatus.SUCCESS:
+            return preliminary
+        status_ret = yield (
+            build_select(STATUS_RETENTION_COLUMNS, "status"),
+            len(STATUS_RETENTION_COLUMNS),
+        )
+        coverage = yield (
+            "select min(date_time),count(*) from actlog "
+            "where originator='SERVER' and servername is null",
+            2,
+        )
+        return evaluate_db_backup_actlog(
+            actlog,
+            status_ret,
+            coverage,
+            now=datetime.now(UTC),
+            max_age=max_age,
+            backup_type=self.backup_type,
+            server_timezone=self.server_timezone,
+        )
+
+
+@dataclass
+class NodeFreshnessCheck(Check):
+    """Regular OS filespace incremental backup freshness for one node."""
+
+    kind: ClassVar[str] = "node_freshness"
+
+    node_name: str
+    filespaces: list[str] | None
+    max_age_seconds: float
+    server_timezone: str | None
+    unsupported_filespace_behavior: str = "unknown"
+
+    def steps(self) -> Steps:
+        node = validate_identifier(self.node_name, "node_name").upper()
+        condition = f"node_name='{node}'"
+        nodes = yield build_select(NODE_COLUMNS, "nodes", [condition]), len(NODE_COLUMNS)
+        spaces = yield (
+            build_select(FILESPACE_COLUMNS, "filespaces", [condition]),
+            len(FILESPACE_COLUMNS),
+        )
+        return evaluate_node_freshness(
+            nodes,
+            spaces,
+            node_name=node,
+            filespaces=self.filespaces,
             now=datetime.now(UTC),
             max_age=timedelta(seconds=self.max_age_seconds),
             server_timezone=self.server_timezone,
+            unsupported_filespace_behavior=self.unsupported_filespace_behavior,
         )
 
 
@@ -260,22 +372,53 @@ class VmFreshnessCheck(Check):
 
 _CHECK_TYPES: dict[str, type[Check]] = {
     check_type.kind: check_type
-    for check_type in (ProcessCheck, EventCheck, DbBackupCheck, VmFreshnessCheck)
+    for check_type in (
+        ProcessCheck,
+        EventCheck,
+        DbBackupCheck,
+        VmFreshnessCheck,
+        NodeFreshnessCheck,
+    )
 }
+
+_SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2})
 
 
 def check_from_dict(data: Mapping[str, Any]) -> Check:
     """Rebuild a check from ``Check.to_dict()``."""
     values = dict(data)
     schema_version = values.pop("schema_version", 1)
-    if type(schema_version) is not int or schema_version != CHECK_SCHEMA_VERSION:
+    if type(schema_version) is not int or schema_version not in _SUPPORTED_SCHEMA_VERSIONS:
         raise StorageProtectConfigError(
             f"Unsupported check schema_version: {schema_version!r}; "
-            f"expected {CHECK_SCHEMA_VERSION}."
+            f"expected one of {sorted(_SUPPORTED_SCHEMA_VERSIONS)}."
         )
     check_type = _CHECK_TYPES.get(str(values.pop("kind", None)))
     if check_type is None:
         raise StorageProtectConfigError(f"Unknown check: {data.get('kind')!r}.")
+    if schema_version == 2 and check_type is not DbBackupCheck:
+        raise StorageProtectConfigError(
+            f"Unsupported check schema_version: 2 for check {check_type.kind!r}."
+        )
+    if check_type is DbBackupCheck:
+        if schema_version == 1 and ("backup_type" in values or "use_actlog" in values):
+            raise StorageProtectConfigError(
+                "DbBackupCheck schema_version=1 does not allow 'backup_type' or 'use_actlog'."
+            )
+        if schema_version == 2:
+            if "backup_type" not in values or "use_actlog" not in values:
+                raise StorageProtectConfigError(
+                    "DbBackupCheck schema_version=2 requires 'backup_type' and 'use_actlog'."
+                )
+            if not isinstance(values["use_actlog"], bool):
+                raise StorageProtectConfigError("DbBackupCheck 'use_actlog' must be a boolean.")
+            if (
+                not isinstance(values["backup_type"], str)
+                or values["backup_type"] not in DB_COMPLETION_MSGNOS
+            ):
+                raise StorageProtectConfigError(
+                    f"Unsupported backup_type {values['backup_type']!r} in DbBackupCheck."
+                )
     try:
         return check_type(**values)
     except TypeError as exc:

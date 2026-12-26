@@ -102,7 +102,7 @@ mypy_path = "src"
 packages = ["storage_protect_airflow_provider"]
 
 [[tool.mypy.overrides]]
-module = ["airflow.*"]
+module = ["airflow.*", "flask_appbuilder.*", "wtforms.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
