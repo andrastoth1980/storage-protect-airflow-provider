@@ -17,17 +17,22 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
 from storage_protect_airflow_provider.evaluators import (
+    ACTLOG_ALERT_COLUMNS,
     ACTLOG_COLUMNS,
     CERT_STATUS_COLUMNS,
     DB_ACTLOG_COLUMNS,
     DB_BACKUP_COLUMNS,
     DB_COMPLETION_MSGNOS,
+    DB_SPACE_COLUMNS,
+    DEVCLASS_COLUMNS,
     EVENT_COLUMNS,
+    FILE_SCRATCH_COLUMNS,
     FILESPACE_COLUMNS,
     NODE_COLUMNS,
     PROCESS_COLUMNS,
     PROCESS_COMPLETION_MSGNOS,
     PROCESS_START_MSGNO,
+    RECOVERY_LOG_COLUMNS,
     STATUS_RETENTION_COLUMNS,
     STGPOOL_COLUMNS,
     VM_BACKUP_COLUMNS,
@@ -36,27 +41,37 @@ from storage_protect_airflow_provider.evaluators import (
     VOLUME_COLUMNS,
     EvalOutcome,
     EvalStatus,
+    evaluate_activity_log_alerts,
     evaluate_certificate_expiry,
     evaluate_db_backup,
     evaluate_db_backup_actlog,
+    evaluate_db_space,
     evaluate_event,
+    evaluate_file_scratch_headroom,
     evaluate_node_freshness,
     evaluate_process,
+    evaluate_recovery_log_usage,
     evaluate_stgpool_usage,
     evaluate_vm_freshness,
     evaluate_volume_errors,
     is_process_running,
+    monitored_msg_numbers,
 )
 from storage_protect_airflow_provider.exceptions import StorageProtectConfigError
 from storage_protect_airflow_provider.result import CommandResult
+from storage_protect_airflow_provider.schema import ColumnProbe
 from storage_protect_airflow_provider.sql import (
     build_filtered_select,
     build_select,
     time_lower_bound,
     time_upper_bound,
 )
-from storage_protect_airflow_provider.time_window import TimeWindow
-from storage_protect_airflow_provider.validation import validate_identifier
+from storage_protect_airflow_provider.time_window import TimeWindow, format_server_time
+from storage_protect_airflow_provider.validation import (
+    validate_command,
+    validate_identifier,
+    validate_timeout,
+)
 
 # SQL text and number of selected columns.
 Query = tuple[str, int]
@@ -403,6 +418,109 @@ class StgpoolUsageCheck(Check):
 
 
 @dataclass
+class RecoveryLogUsageCheck(Check):
+    """Check recovery log utilization and free space."""
+
+    kind: ClassVar[str] = "recovery_log_usage"
+    max_pct_utilized: float = 80.0
+    min_free_mb: float | None = None
+
+    def steps(self) -> Steps:
+        log = yield build_select(RECOVERY_LOG_COLUMNS, "log"), len(RECOVERY_LOG_COLUMNS)
+        return evaluate_recovery_log_usage(
+            log, max_pct_utilized=self.max_pct_utilized, min_free_mb=self.min_free_mb
+        )
+
+
+@dataclass
+class DbSpaceCheck(Check):
+    """Check capacity on each database filesystem."""
+
+    kind: ClassVar[str] = "db_space"
+    max_pct_utilized: float = 85.0
+    min_free_mb: float | None = None
+
+    def steps(self) -> Steps:
+        spaces = yield build_select(DB_SPACE_COLUMNS, "dbspace"), len(DB_SPACE_COLUMNS)
+        return evaluate_db_space(
+            spaces, max_pct_utilized=self.max_pct_utilized, min_free_mb=self.min_free_mb
+        )
+
+
+@dataclass
+class FileScratchHeadroomCheck(Check):
+    """Check a pool's scratch quota only for FILE device classes."""
+
+    kind: ClassVar[str] = "file_scratch_headroom"
+    stgpool_name: str
+    min_free_scratch: int = 1
+    min_free_scratch_pct: float | None = None
+
+    def steps(self) -> Steps:
+        pool = validate_identifier(self.stgpool_name, "stgpool_name")
+        sql = build_filtered_select(FILE_SCRATCH_COLUMNS, "stgpools", "stgpool_name", pool)
+        pools = yield sql, len(FILE_SCRATCH_COLUMNS)
+        devclasses = yield build_select(DEVCLASS_COLUMNS, "devclasses"), len(DEVCLASS_COLUMNS)
+        return evaluate_file_scratch_headroom(
+            pools,
+            devclasses,
+            stgpool_name=pool,
+            min_free_scratch=self.min_free_scratch,
+            min_free_scratch_pct=self.min_free_scratch_pct,
+        )
+
+
+@dataclass
+class ActivityLogAlertCheck(Check):
+    """Count local server alerts within the exact lookback window."""
+
+    kind: ClassVar[str] = "activity_log_alert"
+    msg_numbers: list[int]
+    server_timezone: str | None = None
+    lookback_minutes: float = 60.0
+    min_occurrences: int = 1
+    exclude_msg_numbers: list[int] | None = None
+
+    def steps(self) -> Steps:
+        numbers = monitored_msg_numbers(
+            self.msg_numbers, self.exclude_msg_numbers, self.min_occurrences
+        )
+        minutes = validate_timeout(self.lookback_minutes, "lookback_minutes")
+        now = datetime.now(UTC)
+        # Aggregation removes timestamps, so the usual DST margin cannot be filtered out.
+        upper = format_server_time(now, self.server_timezone)
+        try:
+            lower = format_server_time(now - timedelta(minutes=minutes), self.server_timezone)
+        except OverflowError as exc:
+            raise StorageProtectConfigError("lookback_minutes is too large.") from exc
+        if numbers:
+            sql = (
+                build_select(
+                    ("MSGNO", "COUNT(*) AS CNT"),
+                    "actlog",
+                    [
+                        "originator='SERVER'",
+                        "servername is null",
+                        f"'{lower}'<=date_time",
+                        f"date_time<='{upper}'",
+                        f"msgno in ({','.join(map(str, numbers))})",
+                    ],
+                )
+                + " group by msgno"
+            )
+            validate_command(sql, transport="dsmadmc")
+            actlog = yield sql, len(ACTLOG_ALERT_COLUMNS)
+        else:
+            actlog = CommandResult(columns=(), rows=[])
+        return evaluate_activity_log_alerts(
+            actlog,
+            msg_numbers=self.msg_numbers,
+            exclude_msg_numbers=self.exclude_msg_numbers,
+            min_occurrences=self.min_occurrences,
+        )
+
+
+@dataclass
 class CertificateExpiryCheck(Check):
     """Check the server certificate using the connection's timezone for CLI timestamps."""
 
@@ -413,15 +531,9 @@ class CertificateExpiryCheck(Check):
     def steps(self) -> Steps:
         # Probe COLUMNS first so older servers (e.g. SP 8.1.27) return UNKNOWN
         # instead of an empty HTTP 500 from REST API.
-        col_check = yield (
-            build_select(
-                ("TABNAME", "COLNAME"),
-                "columns",
-                ("tabname='STATUS'", "colname='CERTIFICATE_EXPIRE_DATE'"),
-            ),
-            2,
-        )
-        if not col_check.rows:
+        probe = ColumnProbe("STATUS", ("CERTIFICATE_EXPIRE_DATE",))
+        col_check = yield probe.query()
+        if not probe.present(col_check):
             return EvalOutcome(
                 EvalStatus.UNKNOWN,
                 "STATUS.CERTIFICATE_EXPIRE_DATE is unsupported on this server.",
@@ -473,6 +585,10 @@ _CHECK_TYPES: dict[str, type[Check]] = {
         VmFreshnessCheck,
         NodeFreshnessCheck,
         StgpoolUsageCheck,
+        RecoveryLogUsageCheck,
+        DbSpaceCheck,
+        ActivityLogAlertCheck,
+        FileScratchHeadroomCheck,
         CertificateExpiryCheck,
         VolumeErrorCheck,
     )

@@ -24,14 +24,13 @@ from storage_protect_airflow_provider.evaluators import (
 )
 from storage_protect_airflow_provider.hooks.storage_protect import StorageProtectHook
 from storage_protect_airflow_provider.result import CommandResult
+from storage_protect_airflow_provider.schema import has_columns
 from storage_protect_airflow_provider.sql import build_select
 
 # SQL negation avoids the administrative client's redirection character.
 _VOLUME_FILTER = (
     "not (access='READWRITE') or error_state='YES' or not (read_errors=0) or not (write_errors=0)"
 )
-_CERT_COL_CHECK_COLUMNS = ("TABNAME", "COLNAME")
-_CERT_COL_CHECK_CONDITIONS = ("tabname='STATUS'", "colname='CERTIFICATE_EXPIRE_DATE'")
 
 
 class StorageProtectServerHealthOperator(BaseOperator):
@@ -90,8 +89,7 @@ class StorageProtectServerHealthOperator(BaseOperator):
             if self.check_certificate_expiry:
                 # Query COLUMNS first: on SP 8.1.27 REST returns an empty HTTP 500
                 # (without ANR2940E) if CERTIFICATE_EXPIRE_DATE is selected directly.
-                col_present = query(_CERT_COL_CHECK_COLUMNS, "columns", _CERT_COL_CHECK_CONDITIONS)
-                if col_present.rows:
+                if has_columns(hook.execute, "STATUS", ("CERTIFICATE_EXPIRE_DATE",)):
                     certificate = query(CERT_STATUS_COLUMNS, "status")
                 else:
                     self.log.info("STATUS.CERTIFICATE_EXPIRE_DATE is unsupported on this server.")

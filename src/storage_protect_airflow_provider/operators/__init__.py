@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from storage_protect_airflow_provider.operators.admin_privilege_audit import (
+    StorageProtectAdminPrivilegeAuditOperator,
+)
 from storage_protect_airflow_provider.operators.capacity_report import (
     StorageProtectCapacityReportOperator,
 )
@@ -18,6 +21,7 @@ from storage_protect_airflow_provider.operators.server_health import (
 )
 
 __all__ = [
+    "StorageProtectAdminPrivilegeAuditOperator",
     "StorageProtectCapacityReportOperator",
     "StorageProtectNodeGovernanceAuditOperator",
     "StorageProtectServerHealthOperator",

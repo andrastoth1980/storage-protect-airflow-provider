@@ -13,12 +13,17 @@ from storage_protect_airflow_provider._connection_ui import (
 
 if TYPE_CHECKING:
     from storage_protect_airflow_provider.operators import (
+        StorageProtectAdminPrivilegeAuditOperator,
         StorageProtectCapacityReportOperator,
         StorageProtectNodeGovernanceAuditOperator,
         StorageProtectServerHealthOperator,
     )
     from storage_protect_airflow_provider.sensors import (
+        StorageProtectActivityLogAlertSensor,
         StorageProtectCertificateExpirySensor,
+        StorageProtectDbSpaceSensor,
+        StorageProtectFileScratchHeadroomSensor,
+        StorageProtectRecoveryLogUsageSensor,
         StorageProtectStgpoolUsageSensor,
         StorageProtectVolumeErrorSensor,
     )
@@ -26,6 +31,11 @@ if TYPE_CHECKING:
 __all__ = [
     "__version__",
     "get_provider_info",
+    "StorageProtectAdminPrivilegeAuditOperator",
+    "StorageProtectActivityLogAlertSensor",
+    "StorageProtectDbSpaceSensor",
+    "StorageProtectFileScratchHeadroomSensor",
+    "StorageProtectRecoveryLogUsageSensor",
     "StorageProtectCapacityReportOperator",
     "StorageProtectNodeGovernanceAuditOperator",
     "StorageProtectServerHealthOperator",
@@ -94,6 +104,7 @@ def get_provider_info() -> dict[str, Any]:
                 "integration-name": _INTEGRATION_NAME,
                 "python-modules": [
                     "storage_protect_airflow_provider.operators.query",
+                    "storage_protect_airflow_provider.operators.admin_privilege_audit",
                     "storage_protect_airflow_provider.operators.export",
                     "storage_protect_airflow_provider.operators.coverage_audit",
                     "storage_protect_airflow_provider.operators.capacity_report",
@@ -107,6 +118,10 @@ def get_provider_info() -> dict[str, Any]:
                 "integration-name": _INTEGRATION_NAME,
                 "python-modules": [
                     "storage_protect_airflow_provider.sensors.event",
+                    "storage_protect_airflow_provider.sensors.activity_log_alert",
+                    "storage_protect_airflow_provider.sensors.db_space",
+                    "storage_protect_airflow_provider.sensors.file_scratch_headroom",
+                    "storage_protect_airflow_provider.sensors.recovery_log_usage",
                     "storage_protect_airflow_provider.sensors.db_backup",
                     "storage_protect_airflow_provider.sensors.process",
                     "storage_protect_airflow_provider.sensors.backup_freshness",

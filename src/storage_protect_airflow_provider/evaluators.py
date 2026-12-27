@@ -16,6 +16,12 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any
 
+from storage_protect_airflow_provider.coercion import (
+    normalize_server_row,
+    to_optional_float,
+    to_optional_int,
+    to_yes_no,
+)
 from storage_protect_airflow_provider.exceptions import (
     StorageProtectConfigError,
     StorageProtectProtocolError,
@@ -67,6 +73,30 @@ SERVER_STATUS_COLUMNS = (
     "ACTLOGRETENTION",
 )
 CERT_STATUS_COLUMNS = ("SERVER_NAME", "CERTIFICATE_EXPIRE_DATE")
+RECOVERY_LOG_COLUMNS = ("ACTIVE_LOG_DIR", "TOTAL_SPACE_MB", "USED_SPACE_MB", "FREE_SPACE_MB")
+DB_SPACE_COLUMNS = (
+    "LOCATION",
+    "PATH_NUMBER",
+    "TOTAL_FS_SIZE_MB",
+    "USED_FS_SIZE_MB",
+    "FREE_SPACE_MB",
+)
+ADMIN_PRIVILEGE_COLUMNS = (
+    "ADMIN_NAME",
+    "SYSTEM_PRIV",
+    "POLICY_PRIV",
+    "STORAGE_PRIV",
+    "OPERATOR_PRIV",
+    "CLIENT_ACCESS",
+    "CMD_APPROVER",
+    "LOCKED",
+    "INVALID_PW_COUNT",
+    "MFA_REQUIRED",
+    "SSL_REQUIRED",
+)
+ACTLOG_ALERT_COLUMNS = ("MSGNO", "CNT")
+FILE_SCRATCH_COLUMNS = ("STGPOOL_NAME", "DEVCLASS", "MAXSCRATCH", "NUMSCRATCHUSED", "ACCESS")
+DEVCLASS_COLUMNS = ("DEVCLASS_NAME", "DEVTYPE")
 STGPOOL_COLUMNS = (
     "STGPOOL_NAME",
     "POOLTYPE",
@@ -1020,13 +1050,8 @@ def evaluate_db_backup_actlog(
 
 def _nonnegative(value: Any) -> float | None:
     """Parse a finite, nonnegative measurement without treating blanks as zero."""
-    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
-        return None
-    try:
-        number = float(value)
-    except (ValueError, OverflowError):
-        return None
-    return number if math.isfinite(number) and number >= 0 else None
+    number = to_optional_float(value)
+    return number if number is not None and number >= 0 else None
 
 
 def validate_threshold(value: float, label: str, *, percentage: bool = False) -> None:
@@ -1084,6 +1109,183 @@ def evaluate_stgpool_usage(
     if pct > max_pct_utilized or (min_free_mb is not None and free < min_free_mb):
         return EvalOutcome(EvalStatus.WAIT, f"Insufficient free space in {pool}.", details)
     return EvalOutcome(EvalStatus.SUCCESS, f"Pool {pool} has sufficient free space.", details)
+
+
+def _space_metrics(
+    row: Mapping[str, Any], total_column: str, used_column: str
+) -> tuple[float, float, float, float] | None:
+    total = _nonnegative(row[total_column])
+    used = _nonnegative(row[used_column])
+    free = _nonnegative(row["FREE_SPACE_MB"])
+    if total is None or total == 0 or used is None or free is None:
+        return None
+    pct = used / total * 100
+    return (total, used, free, pct) if math.isfinite(pct) else None
+
+
+def _space_limits(check: str, max_pct: float, min_free: float | None) -> dict[str, Any]:
+    validate_threshold(max_pct, "max_pct_utilized", percentage=True)
+    if min_free is not None:
+        validate_threshold(min_free, "min_free_mb")
+    return {
+        "schema_version": 1,
+        "check": check,
+        "max_pct_utilized": max_pct,
+        "min_free_mb": min_free,
+    }
+
+
+def evaluate_recovery_log_usage(
+    log: CommandResult, *, max_pct_utilized: float = 80.0, min_free_mb: float | None = None
+) -> EvalOutcome:
+    """Check recovery log capacity without exposing its directory."""
+    details = _space_limits("recovery_log_usage", max_pct_utilized, min_free_mb)
+    rows = _records(log, RECOVERY_LOG_COLUMNS)
+    if len(rows) != 1:
+        return EvalOutcome(EvalStatus.UNKNOWN, "Expected one recovery log row.", details)
+    metrics = _space_metrics(rows[0], "TOTAL_SPACE_MB", "USED_SPACE_MB")
+    if metrics is None:
+        return EvalOutcome(EvalStatus.UNKNOWN, "Invalid recovery log metrics.", details)
+    total, used, free, pct = metrics
+    details.update(total_mb=total, used_mb=used, free_mb=free, pct_utilized=pct)
+    if pct > max_pct_utilized or (min_free_mb is not None and free < min_free_mb):
+        return EvalOutcome(EvalStatus.WAIT, "Insufficient recovery log space.", details)
+    return EvalOutcome(EvalStatus.SUCCESS, "Recovery log space is sufficient.", details)
+
+
+def evaluate_db_space(
+    dbspace: CommandResult, *, max_pct_utilized: float = 85.0, min_free_mb: float | None = None
+) -> EvalOutcome:
+    """Require every database filesystem to meet both limits."""
+    details = _space_limits("db_space", max_pct_utilized, min_free_mb)
+    rows = _records(dbspace, DB_SPACE_COLUMNS)
+    details.update(
+        location_count=len(rows),
+        worst_pct_utilized=None,
+        min_free_mb_observed=None,
+        breached_count=None,
+    )
+    if not rows:
+        return EvalOutcome(EvalStatus.UNKNOWN, "No database filesystems returned.", details)
+    worst = 0.0
+    least_free = math.inf
+    breached = 0
+    for row in rows:
+        metrics = _space_metrics(row, "TOTAL_FS_SIZE_MB", "USED_FS_SIZE_MB")
+        if metrics is None:
+            return EvalOutcome(EvalStatus.UNKNOWN, "Invalid database filesystem metrics.", details)
+        _, _, free, pct = metrics
+        worst = max(worst, pct)
+        least_free = min(least_free, free)
+        if pct > max_pct_utilized or (min_free_mb is not None and free < min_free_mb):
+            breached += 1
+    details.update(
+        worst_pct_utilized=worst, min_free_mb_observed=least_free, breached_count=breached
+    )
+    if breached:
+        return EvalOutcome(EvalStatus.WAIT, "Insufficient database filesystem space.", details)
+    return EvalOutcome(EvalStatus.SUCCESS, "All database filesystems meet limits.", details)
+
+
+def evaluate_file_scratch_headroom(
+    pools: CommandResult,
+    devclasses: CommandResult,
+    *,
+    stgpool_name: str,
+    min_free_scratch: int = 1,
+    min_free_scratch_pct: float | None = None,
+) -> EvalOutcome:
+    """Check the FILE scratch quota, independent of physical disk space."""
+    if type(min_free_scratch) is not int or min_free_scratch < 0:
+        raise StorageProtectConfigError("min_free_scratch must be a nonnegative integer.")
+    if min_free_scratch_pct is not None:
+        validate_threshold(min_free_scratch_pct, "min_free_scratch_pct", percentage=True)
+    pool = _required_name(stgpool_name, "stgpool_name")
+    details: dict[str, Any] = {
+        "schema_version": 1,
+        "check": "file_scratch_headroom",
+        "scope": "scratch_quota_only",
+        "stgpool_name": pool,
+        "min_free_scratch": min_free_scratch,
+        "min_free_scratch_pct": min_free_scratch_pct,
+    }
+    rows = [r for r in _records(pools, FILE_SCRATCH_COLUMNS) if _name(r["STGPOOL_NAME"]) == pool]
+    if not rows:
+        return EvalOutcome(EvalStatus.FAILURE, f"Storage pool {pool} does not exist.", details)
+    if len(rows) != 1:
+        return EvalOutcome(EvalStatus.UNKNOWN, "Duplicate storage pool.", details)
+    row = rows[0]
+    devclass = _name(row["DEVCLASS"])
+    types = [
+        _name(r["DEVTYPE"])
+        for r in _records(devclasses, DEVCLASS_COLUMNS)
+        if _name(r["DEVCLASS_NAME"]) == devclass
+    ]
+    if not devclass or types != ["FILE"]:
+        return EvalOutcome(EvalStatus.UNKNOWN, "Expected one FILE device class.", details)
+    if _name(row["ACCESS"]) != "READWRITE":
+        return EvalOutcome(EvalStatus.UNKNOWN, "Pool lacks READWRITE access.", details)
+    maximum = to_optional_int(row["MAXSCRATCH"])
+    used = to_optional_int(row["NUMSCRATCHUSED"])
+    if maximum is None or maximum <= 0 or used is None or not 0 <= used <= maximum:
+        return EvalOutcome(EvalStatus.UNKNOWN, "Invalid scratch quota metrics.", details)
+    free = maximum - used
+    pct = free / maximum * 100
+    details.update(maxscratch=maximum, numscratchused=used, free_scratch=free, free_scratch_pct=pct)
+    if free < min_free_scratch or (min_free_scratch_pct is not None and pct < min_free_scratch_pct):
+        return EvalOutcome(EvalStatus.WAIT, "Insufficient free scratch quota.", details)
+    return EvalOutcome(EvalStatus.SUCCESS, "Free scratch quota is sufficient.", details)
+
+
+def monitored_msg_numbers(
+    msg_numbers: Sequence[int], exclude_msg_numbers: Sequence[int] | None, min_occurrences: int
+) -> list[int]:
+    """Validate message numbers before embedding them in SQL."""
+    if type(min_occurrences) is not int or min_occurrences < 1:
+        raise StorageProtectConfigError("min_occurrences must be a positive integer.")
+    if not msg_numbers:
+        raise StorageProtectConfigError("msg_numbers must not be empty.")
+    excluded = () if exclude_msg_numbers is None else exclude_msg_numbers
+    for numbers in (msg_numbers, excluded):
+        if (
+            not isinstance(numbers, Sequence)
+            or isinstance(numbers, (str, bytes))
+            or any(type(n) is not int or n < 0 for n in numbers)
+        ):
+            raise StorageProtectConfigError("Message numbers must be nonnegative integers.")
+    return sorted(set(msg_numbers).difference(excluded))
+
+
+def evaluate_activity_log_alerts(
+    actlog: CommandResult,
+    *,
+    msg_numbers: Sequence[int],
+    min_occurrences: int = 1,
+    exclude_msg_numbers: Sequence[int] | None = None,
+) -> EvalOutcome:
+    """Apply the threshold per message number, even across repeated result rows."""
+    wanted = set(monitored_msg_numbers(msg_numbers, exclude_msg_numbers, min_occurrences))
+    details: dict[str, Any] = {
+        "schema_version": 1,
+        "check": "activity_log_alert",
+        "min_occurrences": min_occurrences,
+    }
+    counts: dict[int, int] = {}
+    for row in _records(actlog, ACTLOG_ALERT_COLUMNS):
+        number = to_optional_int(row["MSGNO"])
+        count = to_optional_int(row["CNT"])
+        if number is None or number < 0 or count is None or count < 0:
+            return EvalOutcome(EvalStatus.UNKNOWN, "Invalid activity log counts.", details)
+        if number in wanted:
+            counts[number] = counts.get(number, 0) + count
+    alerts = sorted(n for n, count in counts.items() if count >= min_occurrences)
+    details.update(
+        total_matches=sum(counts[n] for n in alerts),
+        alert_counts={str(n): counts[n] for n in alerts[:20]},
+    )
+    if alerts:
+        return EvalOutcome(EvalStatus.FAILURE, "Activity log alert threshold reached.", details)
+    return EvalOutcome(EvalStatus.SUCCESS, "No activity log alert threshold reached.", details)
 
 
 def evaluate_certificate_expiry(
@@ -1290,6 +1492,79 @@ def evaluate_node_governance(
     return summary, rows
 
 
+def _effective_privilege(value: object, system: bool) -> bool | None:
+    if system and _name(value) == "** INCLUDED WITH SYSTEM PRIVILEGE **":
+        return True
+    return to_yes_no(value)
+
+
+def evaluate_admin_privileges(
+    admins: CommandResult,
+    *,
+    allowed_system_admins: Sequence[str] | None = None,
+    fail_on_unexpected_system_admin: bool = False,
+    fail_on_locked: bool = False,
+    require_mfa_for_system: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Audit effective privileges. An empty allowlist permits no system administrators."""
+    if isinstance(allowed_system_admins, str):
+        raise StorageProtectConfigError("allowed_system_admins must be a sequence of names.")
+    allowed = (
+        {_required_name(name, "administrator") for name in allowed_system_admins}
+        if allowed_system_admins is not None
+        else None
+    )
+    rows: list[dict[str, Any]] = []
+    unexpected_names: list[str] = []
+    for row in _records(admins, ADMIN_PRIVILEGE_COLUMNS):
+        name = _name(row["ADMIN_NAME"])
+        system = to_yes_no(row["SYSTEM_PRIV"])
+        locked = to_yes_no(row["LOCKED"])
+        if not name or system is None or locked is None:
+            raise StorageProtectProtocolError("Invalid ADMIN_NAME, SYSTEM_PRIV or LOCKED.")
+        mfa = to_yes_no(row["MFA_REQUIRED"])
+        ssl = row["SSL_REQUIRED"]
+        unexpected = system and allowed is not None and name not in allowed
+        if unexpected and len(unexpected_names) < 20:
+            unexpected_names.append(name)
+        rows.append(
+            {
+                "admin_name": name,
+                "system_priv": system,
+                "policy_priv": _effective_privilege(row["POLICY_PRIV"], system),
+                "storage_priv": _effective_privilege(row["STORAGE_PRIV"], system),
+                "operator_priv": _effective_privilege(row["OPERATOR_PRIV"], system),
+                "client_access": _effective_privilege(row["CLIENT_ACCESS"], system),
+                "cmd_approver": to_yes_no(row["CMD_APPROVER"]),
+                "locked": locked,
+                "invalid_pw_count": to_optional_int(row["INVALID_PW_COUNT"]),
+                "mfa_required": mfa,
+                "ssl_required": "Default" if _name(ssl) == "DEFAULT" else to_yes_no(ssl),
+                "unexpected_system_admin": unexpected,
+                "mfa_missing_system_admin": system and mfa is not True,
+            }
+        )
+    locked_count = sum(r["locked"] for r in rows)
+    unexpected_count = sum(r["unexpected_system_admin"] for r in rows)
+    missing_count = sum(r["mfa_missing_system_admin"] for r in rows)
+    summary = {
+        "schema_version": 1,
+        "total_admins": len(rows),
+        "system_admins": sum(r["system_priv"] for r in rows),
+        "unexpected_system_admins": unexpected_count,
+        "unexpected_system_admin_names": unexpected_names,
+        "locked_admins": locked_count,
+        "mfa_missing_system_admins": missing_count,
+        "passed": not (
+            (fail_on_unexpected_system_admin and unexpected_count)
+            or (fail_on_locked and locked_count)
+            or (require_mfa_for_system and missing_count)
+        ),
+        "report_rows": len(rows),
+    }
+    return summary, rows
+
+
 def evaluate_server_health(
     status: CommandResult,
     database: CommandResult,
@@ -1311,7 +1586,7 @@ def evaluate_server_health(
     databases = _records(database, DB_BACKUP_COLUMNS)
     if len(servers) != 1 or len(databases) != 1:
         raise StorageProtectProtocolError("Expected exactly one STATUS row and one DB row.")
-    server = {key.lower(): value for key, value in servers[0].items()}
+    server = normalize_server_row(servers[0])
     issues: list[str] = []
     if max_db_backup_age_hours is not None:
         validate_threshold(max_db_backup_age_hours, "max_db_backup_age_hours")
