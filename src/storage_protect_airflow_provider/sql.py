@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta
 
 from storage_protect_airflow_provider.time_window import format_server_time
+from storage_protect_airflow_provider.validation import validate_command, validate_identifier
 
 # Local times are ambiguous when daylight saving time ends. The SQL selects a slightly
 # larger range, and the evaluators compare the exact instants. Clocks change by at most two
@@ -22,6 +23,17 @@ def build_select(columns: Sequence[str], table: str, conditions: Sequence[str] =
     """Build a ``SELECT``; the caller has validated everything that is embedded."""
     where = f" where {' and '.join(conditions)}" if conditions else ""
     return f"select {','.join(columns).lower()} from {table}{where}"  # noqa: S608
+
+
+def build_filtered_select(columns: Sequence[str], table: str, key: str, value: str | None) -> str:
+    """Build an optional equality filter and enforce the CLI limit even on REST."""
+    conditions = []
+    if value is not None:
+        name = validate_identifier(value, key).upper()
+        conditions.append(f"{validate_identifier(key, 'column')}='{name}'")
+    sql = build_select(columns, table, conditions)
+    validate_command(sql, transport="dsmadmc")
+    return sql
 
 
 def build_in_batches(
@@ -36,7 +48,6 @@ def build_in_batches(
 ) -> list[str]:
     """Build deterministic ``WHERE <key> IN (...)`` SELECT batches within ``max_command_length``."""
     from storage_protect_airflow_provider.exceptions import StorageProtectConfigError
-    from storage_protect_airflow_provider.validation import validate_identifier
 
     safe_table = validate_identifier(table, "table")
     safe_key = validate_identifier(key_column, "key_column")

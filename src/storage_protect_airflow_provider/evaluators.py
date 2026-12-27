@@ -8,6 +8,7 @@ does not have this shape raises ``StorageProtectProtocolError``.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -57,6 +58,41 @@ FILESPACE_COLUMNS = (
 DB_BACKUP_COLUMNS = ("DATABASE_NAME", "LAST_BACKUP_DATE")
 DB_ACTLOG_COLUMNS = ("DATE_TIME", "MSGNO", "ORIGINATOR", "SERVERNAME", "PROCESS", "MESSAGE")
 STATUS_RETENTION_COLUMNS = ("SERVER_NAME", "ACTLOGRETENTION")
+SERVER_STATUS_COLUMNS = (
+    "SERVER_NAME",
+    "VERSION",
+    "RELEASE",
+    "LEVEL",
+    "SUBLEVEL",
+    "ACTLOGRETENTION",
+)
+CERT_STATUS_COLUMNS = ("SERVER_NAME", "CERTIFICATE_EXPIRE_DATE")
+STGPOOL_COLUMNS = (
+    "STGPOOL_NAME",
+    "POOLTYPE",
+    "DEVCLASS",
+    "ACCESS",
+    "PCT_UTILIZED",
+    "EST_CAPACITY_MB",
+)
+AUDITOCC_COLUMNS = (
+    "NODE_NAME",
+    "BACKUP_MB",
+    "BACKUP_COPY_MB",
+    "ARCHIVE_MB",
+    "ARCHIVE_COPY_MB",
+    "SPACEMG_MB",
+    "TOTAL_MB",
+)
+GOVERNANCE_NODE_COLUMNS = ("NODE_NAME", "DOMAIN_NAME", "LOCKED")
+VOLUME_COLUMNS = (
+    "VOLUME_NAME",
+    "STGPOOL_NAME",
+    "ACCESS",
+    "ERROR_STATE",
+    "READ_ERRORS",
+    "WRITE_ERRORS",
+)
 ACTLOG_COVERAGE_COLUMNS = ("MIN_DATE_TIME", "ROW_COUNT")
 VM_BACKUP_COLUMNS = ("NODE_NAME", "FILESPACE_NAME", "HL_NAME", "BACKUP_DATE")
 
@@ -980,3 +1016,354 @@ def evaluate_db_backup_actlog(
         f"No recent {backup_type} database backup completion found in ACTLOG.",
         cov_details,
     )
+
+
+def _nonnegative(value: Any) -> float | None:
+    """Parse a finite, nonnegative measurement without treating blanks as zero."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def validate_threshold(value: float, label: str, *, percentage: bool = False) -> None:
+    number = _nonnegative(value)
+    if not isinstance(value, (int, float)) or number is None or (percentage and number > 100):
+        bounds = "between 0 and 100" if percentage else "nonnegative"
+        raise StorageProtectConfigError(f"{label} must be a finite number {bounds}.")
+
+
+def _pool_metrics(row: Mapping[str, Any]) -> dict[str, Any]:
+    pct = _nonnegative(row["PCT_UTILIZED"])
+    capacity = _nonnegative(row["EST_CAPACITY_MB"])
+    free = None
+    if pct is not None and capacity is not None:
+        free = capacity * (max(0.0, 100 - pct) / 100)
+    return {
+        "stgpool_name": _name(row["STGPOOL_NAME"]),
+        "access": _name(row["ACCESS"]),
+        "pct_utilized": pct,
+        "est_capacity_mb": capacity,
+        "free_mb": free,
+    }
+
+
+def evaluate_stgpool_usage(
+    pools: CommandResult,
+    *,
+    stgpool_name: str,
+    max_pct_utilized: float = 85.0,
+    min_free_mb: float | None = None,
+) -> EvalOutcome:
+    """Wait for sufficient headroom only when the pool is writable and measurable."""
+    validate_threshold(max_pct_utilized, "max_pct_utilized", percentage=True)
+    if min_free_mb is not None:
+        validate_threshold(min_free_mb, "min_free_mb")
+    pool = _required_name(stgpool_name, "stgpool_name")
+    rows = [r for r in _records(pools, STGPOOL_COLUMNS) if _name(r["STGPOOL_NAME"]) == pool]
+    details: dict[str, Any] = {
+        "schema_version": 1,
+        "check": "stgpool_usage",
+        "stgpool_name": pool,
+        "max_pct_utilized": max_pct_utilized,
+        "min_free_mb": min_free_mb,
+    }
+    if not rows:
+        return EvalOutcome(EvalStatus.FAILURE, f"Storage pool {pool} does not exist.", details)
+    if len(rows) != 1:
+        return EvalOutcome(EvalStatus.UNKNOWN, f"Duplicate storage pool {pool}.", details)
+    details.update(_pool_metrics(rows[0]))
+    pct, free = details["pct_utilized"], details["free_mb"]
+    if details["access"] != "READWRITE":
+        return EvalOutcome(EvalStatus.UNKNOWN, f"Pool {pool} lacks READWRITE access.", details)
+    if pct is None or (min_free_mb is not None and free is None):
+        return EvalOutcome(EvalStatus.UNKNOWN, f"Missing or invalid metrics for {pool}.", details)
+    if pct > max_pct_utilized or (min_free_mb is not None and free < min_free_mb):
+        return EvalOutcome(EvalStatus.WAIT, f"Insufficient free space in {pool}.", details)
+    return EvalOutcome(EvalStatus.SUCCESS, f"Pool {pool} has sufficient free space.", details)
+
+
+def evaluate_certificate_expiry(
+    status: CommandResult,
+    *,
+    now: datetime,
+    min_days_remaining: float = 30.0,
+    server_timezone: str | None = None,
+) -> EvalOutcome:
+    """Compare both possible UTC instants during a repeated local hour."""
+    validate_threshold(min_days_remaining, "min_days_remaining")
+    now_utc = to_utc(now, None)
+    details: dict[str, Any] = {
+        "schema_version": 1,
+        "check": "certificate_expiry",
+        "min_days_remaining": min_days_remaining,
+        "days_remaining": None,
+        "expires_at_utc": None,
+    }
+    rows = _records(status, CERT_STATUS_COLUMNS)
+    if len(rows) != 1:
+        return EvalOutcome(EvalStatus.UNKNOWN, "Expected one certificate status row.", details)
+    details["server_name"] = _name(rows[0]["SERVER_NAME"])
+    try:
+        early, late = _parse_both_folds(rows[0]["CERTIFICATE_EXPIRE_DATE"], server_timezone)
+    except (StorageProtectProtocolError, StorageProtectConfigError) as exc:
+        return EvalOutcome(EvalStatus.UNKNOWN, str(exc), details)
+    if early is None or late is None:
+        return EvalOutcome(EvalStatus.UNKNOWN, "Certificate expiry is missing.", details)
+    days = (early - now_utc).total_seconds() / 86400
+    later_days = (late - now_utc).total_seconds() / 86400
+    if (days < min_days_remaining) != (later_days < min_days_remaining):
+        return EvalOutcome(EvalStatus.UNKNOWN, "DST makes certificate expiry ambiguous.", details)
+    details.update(days_remaining=days, expires_at_utc=early.isoformat())
+    if days < min_days_remaining:
+        return EvalOutcome(EvalStatus.FAILURE, "Certificate lifetime is too short.", details)
+    return EvalOutcome(EvalStatus.SUCCESS, "Certificate lifetime is sufficient.", details)
+
+
+def _error_count(value: Any, column: str) -> int | None:
+    try:
+        count = _optional_int(value, column)
+    except (StorageProtectProtocolError, OverflowError):
+        return None
+    return count if count is not None and count >= 0 else None
+
+
+def evaluate_volume_errors(
+    volumes: CommandResult,
+    *,
+    stgpool_name: str | None = None,
+    max_read_errors: int = 0,
+    max_write_errors: int = 0,
+    require_readwrite: bool = True,
+) -> EvalOutcome:
+    """Count affected volumes, retaining at most 20 names for event metadata."""
+    for label, limit in (
+        ("max_read_errors", max_read_errors),
+        ("max_write_errors", max_write_errors),
+    ):
+        if type(limit) is not int or limit < 0:
+            raise StorageProtectConfigError(f"{label} must be a nonnegative integer.")
+    if not isinstance(require_readwrite, bool):
+        raise StorageProtectConfigError("require_readwrite must be a boolean.")
+    pool = None if stgpool_name is None else _required_name(stgpool_name, "stgpool_name")
+    sample: list[str] = []
+    errors = unknown = checked = 0
+    for row in _records(volumes, VOLUME_COLUMNS):
+        if pool is not None and _name(row["STGPOOL_NAME"]) != pool:
+            continue
+        checked += 1
+        reads = _error_count(row["READ_ERRORS"], "READ_ERRORS")
+        writes = _error_count(row["WRITE_ERRORS"], "WRITE_ERRORS")
+        if reads is None or writes is None:
+            unknown += 1
+        if (
+            (require_readwrite and _name(row["ACCESS"]) != "READWRITE")
+            or _name(row["ERROR_STATE"]) == "YES"
+            or (reads is not None and reads > max_read_errors)
+            or (writes is not None and writes > max_write_errors)
+        ):
+            errors += 1
+            if len(sample) < 20:
+                sample.append(str(row["VOLUME_NAME"]))
+    details = {
+        "schema_version": 1,
+        "check": "volume_error",
+        "stgpool_name": pool,
+        "checked_volumes": checked,
+        "error_volume_count": errors,
+        "unknown_volume_count": unknown,
+        "sample_volumes": sample,
+    }
+    if errors:
+        return EvalOutcome(EvalStatus.FAILURE, f"{errors} volume(s) failed policy.", details)
+    if unknown:
+        return EvalOutcome(EvalStatus.UNKNOWN, "Invalid volume error counts.", details)
+    return EvalOutcome(EvalStatus.SUCCESS, "No volume errors exceed policy.", details)
+
+
+def _total_mb(rows: Sequence[dict[str, Any]], column: str) -> float | None:
+    """An incomplete total is unknown, even when some measurements are available."""
+    total = 0.0
+    for row in rows:
+        if row[column] is None:
+            return None
+        total += row[column]
+    return total if math.isfinite(total) else None
+
+
+def evaluate_capacity(
+    pools: Sequence[CommandResult],
+    occupancy: Sequence[CommandResult],
+    *,
+    max_pct_utilized: float | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Normalize each batch independently, including reordered REST headers."""
+    if max_pct_utilized is not None:
+        validate_threshold(max_pct_utilized, "max_pct_utilized", percentage=True)
+    pool_rows: list[dict[str, Any]] = []
+    node_rows: list[dict[str, Any]] = []
+    for batch in pools:
+        for row in _records(batch, STGPOOL_COLUMNS):
+            metrics = _pool_metrics(row)
+            pct = metrics["pct_utilized"]
+            pool_rows.append(
+                {
+                    "record_type": "stgpool",
+                    **metrics,
+                    "pooltype": row["POOLTYPE"],
+                    "devclass": row["DEVCLASS"],
+                    "over_threshold": (
+                        None if pct is None or max_pct_utilized is None else pct > max_pct_utilized
+                    ),
+                }
+            )
+    for batch in occupancy:
+        for row in _records(batch, AUDITOCC_COLUMNS):
+            node_rows.append(
+                {
+                    "record_type": "auditocc",
+                    "node_name": _name(row["NODE_NAME"]),
+                    **{key.lower(): _nonnegative(row[key]) for key in AUDITOCC_COLUMNS[1:]},
+                }
+            )
+    over = sum(r["over_threshold"] is True for r in pool_rows)
+    summary = {
+        "schema_version": 1,
+        "pool_count": len(pool_rows),
+        "node_count": len(node_rows),
+        "total_est_capacity_mb": _total_mb(pool_rows, "est_capacity_mb"),
+        "total_auditocc_mb": _total_mb(node_rows, "total_mb"),
+        "pools_over_threshold": over,
+        "pools_unknown_utilization": sum(r["pct_utilized"] is None for r in pool_rows),
+        "pools_unknown_capacity": sum(r["est_capacity_mb"] is None for r in pool_rows),
+        "passed": over == 0,
+    }
+    return summary, pool_rows + node_rows
+
+
+def evaluate_node_governance(
+    nodes: CommandResult,
+    associations: CommandResult,
+    *,
+    domain_name: str | None = None,
+    fail_on_locked: bool = False,
+    fail_on_unassociated: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Join on both domain and node. Multiple schedules still count as one association."""
+    domain = None if domain_name is None else _required_name(domain_name, "domain_name")
+    associated = {
+        (_name(row["DOMAIN_NAME"]), _name(row["NODE_NAME"]))
+        for row in _records(associations, AUDIT_ASSOCIATION_COLUMNS)
+        if _name(row["SCHEDULE_NAME"]) and _name(row["DOMAIN_NAME"]) and _name(row["NODE_NAME"])
+    }
+    rows: list[dict[str, Any]] = []
+    for row in _records(nodes, GOVERNANCE_NODE_COLUMNS):
+        node_domain, node = _name(row["DOMAIN_NAME"]), _name(row["NODE_NAME"])
+        if domain is not None and node_domain != domain:
+            continue
+        locked = _name(row["LOCKED"])
+        if not node or locked not in ("YES", "NO"):
+            raise StorageProtectProtocolError("Invalid NODE_NAME or LOCKED in NODES.")
+        rows.append(
+            {
+                "node_name": node,
+                "domain_name": node_domain or None,
+                "locked": locked == "YES",
+                "unassociated": (node_domain, node) not in associated,
+            }
+        )
+    locked_count = sum(r["locked"] for r in rows)
+    unassociated_count = sum(r["unassociated"] for r in rows)
+    summary = {
+        "schema_version": 1,
+        "total_nodes": len(rows),
+        "locked_nodes": locked_count,
+        "unassociated_nodes": unassociated_count,
+        "passed": not (
+            (fail_on_locked and locked_count) or (fail_on_unassociated and unassociated_count)
+        ),
+        "report_rows": len(rows),
+    }
+    return summary, rows
+
+
+def evaluate_server_health(
+    status: CommandResult,
+    database: CommandResult,
+    pools: CommandResult,
+    volumes: CommandResult,
+    certificate: CommandResult | None = None,
+    *,
+    now: datetime,
+    server_timezone: str | None = None,
+    max_db_backup_age_hours: float | None = 24,
+    fail_on_pool_access: bool = True,
+    fail_on_volume_errors: bool = True,
+    check_certificate_expiry: bool = True,
+    min_certificate_days: float = 30.0,
+) -> dict[str, Any]:
+    """Combine the independent snapshot queries into a bounded health summary."""
+    now_utc = to_utc(now, None)
+    servers = _records(status, SERVER_STATUS_COLUMNS)
+    databases = _records(database, DB_BACKUP_COLUMNS)
+    if len(servers) != 1 or len(databases) != 1:
+        raise StorageProtectProtocolError("Expected exactly one STATUS row and one DB row.")
+    server = {key.lower(): value for key, value in servers[0].items()}
+    issues: list[str] = []
+    if max_db_backup_age_hours is not None:
+        validate_threshold(max_db_backup_age_hours, "max_db_backup_age_hours")
+    try:
+        backup, later = _parse_both_folds(databases[0]["LAST_BACKUP_DATE"], server_timezone)
+    except (StorageProtectConfigError, StorageProtectProtocolError):
+        backup = later = None
+    age = (now_utc - backup).total_seconds() / 3600 if backup is not None else None
+    if max_db_backup_age_hours is not None and (
+        age is None or age > max_db_backup_age_hours or later is None or later > now_utc
+    ):
+        issues.append("db_backup")
+    pool_rows = _records(pools, STGPOOL_COLUMNS)
+    unavailable = [
+        _name(row["STGPOOL_NAME"]) for row in pool_rows if _name(row["ACCESS"]) != "READWRITE"
+    ]
+    if fail_on_pool_access and unavailable:
+        issues.append("pool_access")
+    volume = evaluate_volume_errors(volumes)
+    if fail_on_volume_errors and volume.status is not EvalStatus.SUCCESS:
+        issues.append("volume_errors")
+
+    cert: dict[str, Any]
+    if not check_certificate_expiry:
+        cert = {"certificate_status": "disabled"}
+    elif certificate is None:
+        cert = {"certificate_status": "unsupported"}
+    else:
+        expiry = evaluate_certificate_expiry(
+            certificate,
+            now=now_utc,
+            server_timezone=server_timezone,
+            min_days_remaining=min_certificate_days,
+        )
+        cert = {"certificate_status": expiry.status.value, **expiry.details}
+        if expiry.status is not EvalStatus.SUCCESS:
+            issues.append("certificate_expiry")
+    return {
+        "schema_version": 1,
+        "server": server,
+        "db_backup": {
+            "database_name": databases[0]["DATABASE_NAME"],
+            "last_backup_utc": backup.isoformat() if backup else None,
+            "age_hours": age,
+        },
+        "pools": {
+            "pool_count": len(pool_rows),
+            "non_readwrite_count": len(unavailable),
+            "sample_pools": unavailable[:20],
+        },
+        "volumes": dict(volume.details),
+        "certificate": cert,
+        "healthy": not issues,
+        "issues": issues,
+    }

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from storage_protect_airflow_provider._connection_ui import (
     CONNECTION_TYPE,
@@ -11,9 +11,45 @@ from storage_protect_airflow_provider._connection_ui import (
     build_provider_info_ui_field_behaviour,
 )
 
+if TYPE_CHECKING:
+    from storage_protect_airflow_provider.operators import (
+        StorageProtectCapacityReportOperator,
+        StorageProtectNodeGovernanceAuditOperator,
+        StorageProtectServerHealthOperator,
+    )
+    from storage_protect_airflow_provider.sensors import (
+        StorageProtectCertificateExpirySensor,
+        StorageProtectStgpoolUsageSensor,
+        StorageProtectVolumeErrorSensor,
+    )
+
+__all__ = [
+    "__version__",
+    "get_provider_info",
+    "StorageProtectCapacityReportOperator",
+    "StorageProtectNodeGovernanceAuditOperator",
+    "StorageProtectServerHealthOperator",
+    "StorageProtectStgpoolUsageSensor",
+    "StorageProtectCertificateExpirySensor",
+    "StorageProtectVolumeErrorSensor",
+]
+
 __version__ = "0.1.0.dev0"
 
 _INTEGRATION_NAME = "IBM Storage Protect"
+
+
+def __getattr__(name: str) -> Any:
+    """Keep provider discovery and pure checks importable without Airflow."""
+    if name in __all__ and name.endswith("Operator"):
+        from storage_protect_airflow_provider import operators
+
+        return getattr(operators, name)
+    if name in __all__ and name.endswith("Sensor"):
+        from storage_protect_airflow_provider import sensors
+
+        return getattr(sensors, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def get_provider_info() -> dict[str, Any]:
@@ -60,6 +96,9 @@ def get_provider_info() -> dict[str, Any]:
                     "storage_protect_airflow_provider.operators.query",
                     "storage_protect_airflow_provider.operators.export",
                     "storage_protect_airflow_provider.operators.coverage_audit",
+                    "storage_protect_airflow_provider.operators.capacity_report",
+                    "storage_protect_airflow_provider.operators.node_governance_audit",
+                    "storage_protect_airflow_provider.operators.server_health",
                 ],
             }
         ],
@@ -72,6 +111,9 @@ def get_provider_info() -> dict[str, Any]:
                     "storage_protect_airflow_provider.sensors.process",
                     "storage_protect_airflow_provider.sensors.backup_freshness",
                     "storage_protect_airflow_provider.sensors.node_backup_freshness",
+                    "storage_protect_airflow_provider.sensors.stgpool_usage",
+                    "storage_protect_airflow_provider.sensors.certificate_expiry",
+                    "storage_protect_airflow_provider.sensors.volume_error",
                 ],
             }
         ],

@@ -4,14 +4,8 @@
 
 from __future__ import annotations
 
-import contextlib
-import csv
-import json
-import os
-import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any, Literal
 
 from storage_protect_airflow_provider._compat import (
@@ -32,6 +26,10 @@ from storage_protect_airflow_provider.exceptions import (
     StorageProtectProtocolError,
 )
 from storage_protect_airflow_provider.hooks.storage_protect import StorageProtectHook
+from storage_protect_airflow_provider.operators._report import (
+    validate_report_format,
+    write_report_atomic,
+)
 from storage_protect_airflow_provider.result import CommandResult
 from storage_protect_airflow_provider.sql import build_in_batches
 from storage_protect_airflow_provider.validation import validate_identifier, validate_timeout
@@ -179,8 +177,7 @@ class StorageProtectCoverageAuditOperator(BaseOperator):
             unsupported_filespace_behavior=self.unsupported_filespace_behavior,
         )
         max_age_seconds = validate_timeout(self.max_age_hours, "max_age_hours") * 3600
-        if self.output_format not in ("jsonl", "csv"):
-            raise StorageProtectConfigError("output_format must be 'jsonl' or 'csv'.")
+        validate_report_format(self.output_format)
         if (
             isinstance(self.max_batches, bool)
             or not isinstance(self.max_batches, int)
@@ -206,45 +203,6 @@ class StorageProtectCoverageAuditOperator(BaseOperator):
             else validate_identifier(self.schedule_name, "schedule_name").upper()
         )
         return expected, max_age_seconds, domain, schedule
-
-    @staticmethod
-    def _write_report_atomic(
-        path_str: str,
-        output_format: Literal["jsonl", "csv"],
-        report_rows: list[dict[str, Any]],
-    ) -> None:
-        target = Path(path_str)
-        if target.is_dir():
-            raise StorageProtectConfigError(f"output_path is a directory: {target}.")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_name(f"{target.name}.tmp.{uuid.uuid4().hex}")
-        created = False
-        try:
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            created = True
-            try:
-                if hasattr(os, "fchmod"):
-                    os.fchmod(fd, 0o600)
-                raw_file = os.fdopen(fd, "w", encoding="utf-8", newline="")
-            except BaseException:
-                os.close(fd)
-                raise
-            with raw_file as file:
-                if output_format == "jsonl":
-                    for row in report_rows:
-                        file.write(json.dumps(row, ensure_ascii=False) + "\n")
-                else:
-                    writer = csv.DictWriter(file, fieldnames=list(_REPORT_COLUMNS))
-                    writer.writeheader()
-                    writer.writerows(report_rows)
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(temporary, target)
-        except BaseException:
-            if created:
-                with contextlib.suppress(OSError):
-                    temporary.unlink(missing_ok=True)
-            raise
 
     def execute(self, context: Any) -> dict[str, Any]:  # noqa: ARG002
         """Run the coverage audit, write optional detail report, and enforce failure policy."""
@@ -396,7 +354,7 @@ class StorageProtectCoverageAuditOperator(BaseOperator):
         )
 
         if self.output_path is not None:
-            self._write_report_atomic(self.output_path, self.output_format, report_rows)
+            write_report_atomic(self.output_path, self.output_format, report_rows, _REPORT_COLUMNS)
 
         summary: dict[str, Any] = {
             "schema_version": 1,

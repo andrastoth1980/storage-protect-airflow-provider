@@ -18,6 +18,7 @@ from typing import Any, ClassVar
 
 from storage_protect_airflow_provider.evaluators import (
     ACTLOG_COLUMNS,
+    CERT_STATUS_COLUMNS,
     DB_ACTLOG_COLUMNS,
     DB_BACKUP_COLUMNS,
     DB_COMPLETION_MSGNOS,
@@ -28,22 +29,32 @@ from storage_protect_airflow_provider.evaluators import (
     PROCESS_COMPLETION_MSGNOS,
     PROCESS_START_MSGNO,
     STATUS_RETENTION_COLUMNS,
+    STGPOOL_COLUMNS,
     VM_BACKUP_COLUMNS,
     VM_FILESPACE_PREFIX,
     VM_RESTORE_POINT_HL_NAME,
+    VOLUME_COLUMNS,
     EvalOutcome,
     EvalStatus,
+    evaluate_certificate_expiry,
     evaluate_db_backup,
     evaluate_db_backup_actlog,
     evaluate_event,
     evaluate_node_freshness,
     evaluate_process,
+    evaluate_stgpool_usage,
     evaluate_vm_freshness,
+    evaluate_volume_errors,
     is_process_running,
 )
 from storage_protect_airflow_provider.exceptions import StorageProtectConfigError
 from storage_protect_airflow_provider.result import CommandResult
-from storage_protect_airflow_provider.sql import build_select, time_lower_bound, time_upper_bound
+from storage_protect_airflow_provider.sql import (
+    build_filtered_select,
+    build_select,
+    time_lower_bound,
+    time_upper_bound,
+)
 from storage_protect_airflow_provider.time_window import TimeWindow
 from storage_protect_airflow_provider.validation import validate_identifier
 
@@ -370,6 +381,89 @@ class VmFreshnessCheck(Check):
         )
 
 
+@dataclass
+class StgpoolUsageCheck(Check):
+    """Check a single storage pool for writable space."""
+
+    kind: ClassVar[str] = "stgpool_usage"
+    stgpool_name: str
+    max_pct_utilized: float = 85.0
+    min_free_mb: float | None = None
+
+    def steps(self) -> Steps:
+        pool = validate_identifier(self.stgpool_name, "stgpool_name")
+        sql = build_filtered_select(STGPOOL_COLUMNS, "stgpools", "stgpool_name", pool)
+        pools = yield sql, len(STGPOOL_COLUMNS)
+        return evaluate_stgpool_usage(
+            pools,
+            stgpool_name=pool,
+            max_pct_utilized=self.max_pct_utilized,
+            min_free_mb=self.min_free_mb,
+        )
+
+
+@dataclass
+class CertificateExpiryCheck(Check):
+    """Check the server certificate using the connection's timezone for CLI timestamps."""
+
+    kind: ClassVar[str] = "certificate_expiry"
+    min_days_remaining: float = 30.0
+    server_timezone: str | None = None
+
+    def steps(self) -> Steps:
+        # Probe COLUMNS first so older servers (e.g. SP 8.1.27) return UNKNOWN
+        # instead of an empty HTTP 500 from REST API.
+        col_check = yield (
+            build_select(
+                ("TABNAME", "COLNAME"),
+                "columns",
+                ("tabname='STATUS'", "colname='CERTIFICATE_EXPIRE_DATE'"),
+            ),
+            2,
+        )
+        if not col_check.rows:
+            return EvalOutcome(
+                EvalStatus.UNKNOWN,
+                "STATUS.CERTIFICATE_EXPIRE_DATE is unsupported on this server.",
+                {
+                    "schema_version": 1,
+                    "check": "certificate_expiry",
+                    "min_days_remaining": self.min_days_remaining,
+                    "days_remaining": None,
+                    "expires_at_utc": None,
+                },
+            )
+        status = yield build_select(CERT_STATUS_COLUMNS, "status"), len(CERT_STATUS_COLUMNS)
+        return evaluate_certificate_expiry(
+            status,
+            now=datetime.now(UTC),
+            min_days_remaining=self.min_days_remaining,
+            server_timezone=self.server_timezone,
+        )
+
+
+@dataclass
+class VolumeErrorCheck(Check):
+    """Check all volumes or the volumes in a single storage pool."""
+
+    kind: ClassVar[str] = "volume_error"
+    stgpool_name: str | None = None
+    max_read_errors: int = 0
+    max_write_errors: int = 0
+    require_readwrite: bool = True
+
+    def steps(self) -> Steps:
+        sql = build_filtered_select(VOLUME_COLUMNS, "volumes", "stgpool_name", self.stgpool_name)
+        volumes = yield sql, len(VOLUME_COLUMNS)
+        return evaluate_volume_errors(
+            volumes,
+            stgpool_name=self.stgpool_name,
+            max_read_errors=self.max_read_errors,
+            max_write_errors=self.max_write_errors,
+            require_readwrite=self.require_readwrite,
+        )
+
+
 _CHECK_TYPES: dict[str, type[Check]] = {
     check_type.kind: check_type
     for check_type in (
@@ -378,6 +472,9 @@ _CHECK_TYPES: dict[str, type[Check]] = {
         DbBackupCheck,
         VmFreshnessCheck,
         NodeFreshnessCheck,
+        StgpoolUsageCheck,
+        CertificateExpiryCheck,
+        VolumeErrorCheck,
     )
 }
 
