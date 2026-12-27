@@ -253,6 +253,59 @@ def test_evaluate_activity_log_alerts() -> None:
             msg_numbers=[],
         )
 
+    # Excluding every monitored message must raise ConfigError instead of silent SUCCESS.
+    with pytest.raises(StorageProtectConfigError, match="excluded"):
+        evaluate_activity_log_alerts(
+            CommandResult(columns=ACTLOG_ALERT_COLUMNS, rows=[]),
+            msg_numbers=[2578],
+            exclude_msg_numbers=[2578],
+        )
+
+
+def test_activity_log_alert_dst_ambiguous_window_returns_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            return datetime(2026, 10, 25, 1, 5, tzinfo=UTC)
+
+    monkeypatch.setattr(checks, "datetime", _FrozenDatetime)
+    chk = checks.ActivityLogAlertCheck(
+        msg_numbers=[2578],
+        server_timezone="Europe/Budapest",
+        lookback_minutes=30.0,
+    )
+    out = checks.run_check(
+        chk,
+        lambda sql, *, expected_columns=None: (_ for _ in ()).throw(
+            AssertionError("Must not run SQL for DST-ambiguous window")
+        ),
+    )
+    assert out.status is EvalStatus.UNKNOWN
+
+    # Ascending but ambiguous bounds inside the repeated hour (02:20 -> 02:35 CEST/CET).
+    class _AscendingAmbiguous(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            return datetime(2026, 10, 25, 1, 35, tzinfo=UTC)
+
+    monkeypatch.setattr(checks, "datetime", _AscendingAmbiguous)
+    chk_asc = checks.ActivityLogAlertCheck(
+        msg_numbers=[2578],
+        server_timezone="Europe/Budapest",
+        lookback_minutes=15.0,
+    )
+    out_asc = checks.run_check(
+        chk_asc,
+        lambda sql, *, expected_columns=None: (_ for _ in ()).throw(
+            AssertionError("Must not run SQL for ascending DST-ambiguous window")
+        ),
+    )
+    assert out_asc.status is EvalStatus.UNKNOWN
+
 
 def test_evaluate_admin_privileges_handles_included_with_system() -> None:
     rows = [

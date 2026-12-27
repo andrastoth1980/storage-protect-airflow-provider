@@ -31,11 +31,22 @@ Independent, **read-only** provider for Apache Airflow® that queries and monito
 | `StorageProtectQueryOperator` | Returns the rows of a short query as XCom |
 | `StorageProtectExportOperator` | Streams a large `SELECT` to a CSV or JSON Lines file (`dsmadmc` only) |
 | `StorageProtectCoverageAuditOperator` | Audits backup freshness and optional schedule membership for an expected set of nodes (adaptive `IN` batches + optional atomic report) |
+| `StorageProtectCapacityReportOperator` | Reports `STGPOOLS` and `AUDITOCC` capacity/occupancy with optional `max_pct_utilized` policy (fails on unknown utilization or 0 pools when threshold is set) |
+| `StorageProtectServerHealthOperator` | Single read-only health snapshot (`STATUS`, `DB`, `STGPOOLS`, `VOLUMES`, `COLUMNS`-gated `CERTIFICATE_EXPIRE_DATE`) |
+| `StorageProtectNodeGovernanceAuditOperator` | Audits locked nodes (`NODES.LOCKED='YES'`) and nodes without schedule associations in an optional domain |
+| `StorageProtectAdminPrivilegeAuditOperator` | Audits `ADMINS` effective privileges (including `"** Included with system privilege **"`) and MFA/lock status without exposing contact details |
 | `StorageProtectProcessSensor` | Waits for a background process and checks its closing message (`ANR0985I` / `ANR0986I`) |
 | `StorageProtectEventSensor` | Waits until a client schedule has completed on every expected node |
 | `StorageProtectDbBackupSensor` | Waits for a recent database backup (`DB.LAST_BACKUP_DATE` or type-specific `ACTLOG` `full` / `incr` / `snapshot` / `any` with retention proof) |
 | `StorageProtectNodeBackupFreshnessSensor` | Waits for recent full-filespace incremental backups on regular OS filesystems of a node |
 | `StorageProtectBackupFreshnessSensor` | Waits for a recent restore point of a VMware VM |
+| `StorageProtectStgpoolUsageSensor` | Waits until a writable storage pool with positive capacity meets `max_pct_utilized` and `min_free_mb` |
+| `StorageProtectCertificateExpirySensor` | Checks `STATUS.CERTIFICATE_EXPIRE_DATE` (`COLUMNS`-gated; returns `UNKNOWN` on SP 8.1.27) |
+| `StorageProtectVolumeErrorSensor` | Verifies the requested pool exists and checks `VOLUMES` access, `ERROR_STATE`, and read/write error limits |
+| `StorageProtectRecoveryLogUsageSensor` | Waits for sufficient active recovery log space (`LOG`) |
+| `StorageProtectDbSpaceSensor` | Waits until every database filesystem (`DBSPACE`) meets `max_pct_utilized` and `min_free_mb` |
+| `StorageProtectActivityLogAlertSensor` | Monitors bounded server-side `ACTLOG` `GROUP BY msgno` alert counts (no `MESSAGE` column; returns `UNKNOWN` on DST-ambiguous windows) |
+| `StorageProtectFileScratchHeadroomSensor` | Waits for free `FILE` storage-pool scratch quota (`scope="scratch_quota_only"`) |
 | `StorageProtectSensorTrigger` | Async trigger behind `deferrable=True` of the sensors |
 
 Version 0.1 is read-only: it rejects every command other than `SELECT` and `QUERY` before sending
@@ -111,9 +122,10 @@ redirect its output to a file, even inside quotes.
 Connection type: `ibm_storage_protect`. The default connection ID is `storage_protect_default`.
 Five non-boolean fields (`transport`, `server_timezone`, `api_version`, `dsmadmc_path`, `optfile`)
 are exposed as dedicated Connection UI form fields in Airflow 2.11–3.4 (via WTForms on Airflow
-2.11–3.1 and declarative `conn-fields` on Airflow 3.2+). Security-sensitive options (`verify_ssl`,
-`use_https`, `allow_write`) and `cli_timeout_seconds` stay in Extra JSON so an untouched UI
-checkbox can never disable TLS or HTTPS.
+2.11–3.1 and declarative `conn-fields` on Airflow 3.2+). Security-sensitive options (`verify_ssl`, `use_https`, `allow_write`) and `cli_timeout_seconds`
+stay in Extra JSON so an untouched UI checkbox can never disable TLS or HTTPS. `allow_write` is
+validated as a strict JSON boolean and is currently **reserved for future write support** — the
+provider stays strictly read-only even if `allow_write` is set to `true`.
 
 | Field | Meaning |
 | --- | --- |

@@ -110,7 +110,9 @@ class StorageProtectCapacityReportOperator(BaseOperator):
         self.log.info("Capacity report summary: %s", summary)
         if not summary["passed"]:
             raise AirflowFailException(
-                f"{summary['pools_over_threshold']} pool(s) exceed "
-                f"{self.max_pct_utilized}% utilization."
+                f"Capacity policy failed (pools={summary['pool_count']}, "
+                f"over_threshold={summary['pools_over_threshold']}, "
+                f"unknown_utilization={summary['pools_unknown_utilization']}, "
+                f"max_pct_utilized={self.max_pct_utilized})."
             )
         return summary

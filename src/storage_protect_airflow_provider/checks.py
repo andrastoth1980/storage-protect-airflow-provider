@@ -66,7 +66,11 @@ from storage_protect_airflow_provider.sql import (
     time_lower_bound,
     time_upper_bound,
 )
-from storage_protect_airflow_provider.time_window import TimeWindow, format_server_time
+from storage_protect_airflow_provider.time_window import (
+    TimeWindow,
+    format_server_time,
+    parse_server_timestamp,
+)
 from storage_protect_airflow_provider.validation import (
     validate_command,
     validate_identifier,
@@ -488,30 +492,51 @@ class ActivityLogAlertCheck(Check):
         minutes = validate_timeout(self.lookback_minutes, "lookback_minutes")
         now = datetime.now(UTC)
         # Aggregation removes timestamps, so the usual DST margin cannot be filtered out.
-        upper = format_server_time(now, self.server_timezone)
+        now_utc = now
         try:
-            lower = format_server_time(now - timedelta(minutes=minutes), self.server_timezone)
+            start_utc = now - timedelta(minutes=minutes)
+            lower = format_server_time(start_utc, self.server_timezone)
         except OverflowError as exc:
             raise StorageProtectConfigError("lookback_minutes is too large.") from exc
-        if numbers:
-            sql = (
-                build_select(
-                    ("MSGNO", "COUNT(*) AS CNT"),
-                    "actlog",
-                    [
-                        "originator='SERVER'",
-                        "servername is null",
-                        f"'{lower}'<=date_time",
-                        f"date_time<='{upper}'",
-                        f"msgno in ({','.join(map(str, numbers))})",
-                    ],
-                )
-                + " group by msgno"
+        upper = format_server_time(now_utc, self.server_timezone)
+        lower_f0 = parse_server_timestamp(lower, self.server_timezone, fold=0)
+        lower_f1 = parse_server_timestamp(lower, self.server_timezone, fold=1)
+        upper_f0 = parse_server_timestamp(upper, self.server_timezone, fold=0)
+        upper_f1 = parse_server_timestamp(upper, self.server_timezone, fold=1)
+        if (
+            lower >= upper
+            or lower_f0 is None
+            or lower_f1 is None
+            or upper_f0 is None
+            or upper_f1 is None
+            or lower_f0.astimezone(UTC) != lower_f1.astimezone(UTC)
+            or upper_f0.astimezone(UTC) != upper_f1.astimezone(UTC)
+        ):
+            return EvalOutcome(
+                EvalStatus.UNKNOWN,
+                "Daylight saving time makes the ACTLOG alert window ambiguous or inverted.",
+                {
+                    "schema_version": 1,
+                    "check": "activity_log_alert",
+                    "min_occurrences": self.min_occurrences,
+                },
             )
-            validate_command(sql, transport="dsmadmc")
-            actlog = yield sql, len(ACTLOG_ALERT_COLUMNS)
-        else:
-            actlog = CommandResult(columns=(), rows=[])
+        sql = (
+            build_select(
+                ("MSGNO", "COUNT(*) AS CNT"),
+                "actlog",
+                [
+                    "originator='SERVER'",
+                    "servername is null",
+                    f"'{lower}'<=date_time",
+                    f"date_time<='{upper}'",
+                    f"msgno in ({','.join(map(str, numbers))})",
+                ],
+            )
+            + " group by msgno"
+        )
+        validate_command(sql, transport="dsmadmc")
+        actlog = yield sql, len(ACTLOG_ALERT_COLUMNS)
         return evaluate_activity_log_alerts(
             actlog,
             msg_numbers=self.msg_numbers,
@@ -565,11 +590,32 @@ class VolumeErrorCheck(Check):
     require_readwrite: bool = True
 
     def steps(self) -> Steps:
-        sql = build_filtered_select(VOLUME_COLUMNS, "volumes", "stgpool_name", self.stgpool_name)
+        pool: str | None = None
+        if self.stgpool_name is not None:
+            pool = validate_identifier(self.stgpool_name, "stgpool_name").upper()
+            pool_sql = build_filtered_select(
+                ("STGPOOL_NAME", "ACCESS"), "stgpools", "stgpool_name", pool
+            )
+            pool_res = yield pool_sql, 2
+            if not pool_res.rows:
+                return EvalOutcome(
+                    EvalStatus.FAILURE,
+                    f"Storage pool {pool} does not exist.",
+                    {
+                        "schema_version": 1,
+                        "check": "volume_error",
+                        "stgpool_name": pool,
+                        "checked_volumes": 0,
+                        "error_volume_count": 0,
+                        "unknown_volume_count": 0,
+                        "sample_volumes": [],
+                    },
+                )
+        sql = build_filtered_select(VOLUME_COLUMNS, "volumes", "stgpool_name", pool)
         volumes = yield sql, len(VOLUME_COLUMNS)
         return evaluate_volume_errors(
             volumes,
-            stgpool_name=self.stgpool_name,
+            stgpool_name=pool,
             max_read_errors=self.max_read_errors,
             max_write_errors=self.max_write_errors,
             require_readwrite=self.require_readwrite,

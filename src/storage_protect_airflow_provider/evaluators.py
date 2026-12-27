@@ -487,12 +487,17 @@ def evaluate_db_backup(
         )
     finished = parse_server_timestamp(records[0]["LAST_BACKUP_DATE"], server_timezone)
     if finished is None:
-        return EvalOutcome(EvalStatus.WAIT, "No full database backup is recorded.")
+        return EvalOutcome(EvalStatus.WAIT, "No database backup is recorded.")
     details = {"last_backup_utc": finished.isoformat()}
     if is_within_max_age(finished, now_utc, max_age):
-        return EvalOutcome(EvalStatus.SUCCESS, "The full database backup is recent.", details)
+        return EvalOutcome(
+            EvalStatus.SUCCESS,
+            "The database backup is recent (DB.LAST_BACKUP_DATE updates on full and incremental "
+            "backups).",
+            details,
+        )
     return EvalOutcome(
-        EvalStatus.WAIT, "The last full database backup is too old or in the future.", details
+        EvalStatus.WAIT, "The last database backup is too old or in the future.", details
     )
 
 
@@ -610,6 +615,7 @@ def _assess_single_filespace(
     now_utc: datetime,
     max_age: timedelta,
     server_timezone: str | None,
+    clock_skew_tolerance: timedelta = timedelta(minutes=2),
 ) -> FilespaceAssessment:
     norm_type = (fs_type or "").strip().upper()
     if not norm_type or norm_type not in SUPPORTED_FILESPACE_TYPES:
@@ -627,15 +633,16 @@ def _assess_single_filespace(
 
     start0, start1 = _parse_both_folds(raw_start, server_timezone)
     end0, end1 = _parse_both_folds(raw_end, server_timezone)
+    latest_allowed = now_utc + clock_skew_tolerance
 
     def _classify_pair(s: datetime | None, e: datetime | None) -> tuple[str, str, float | None]:
-        if (s is not None and s > now_utc) or (e is not None and e > now_utc):
+        if (s is not None and s > latest_allowed) or (e is not None and e > latest_allowed):
             return ("unknown", "future_timestamp", None)
         if s is None and e is None:
             return ("no_backup", "no_backup", None)
         if e is None:
             return ("unknown", "unfinished_backup", None)
-        age = (now_utc - e).total_seconds()
+        age = max(0.0, (now_utc - e).total_seconds())
         if s is not None and s > e:
             return ("unknown", "unfinished_backup", age)
         if age <= max_age.total_seconds():
@@ -1102,8 +1109,13 @@ def evaluate_stgpool_usage(
         return EvalOutcome(EvalStatus.UNKNOWN, f"Duplicate storage pool {pool}.", details)
     details.update(_pool_metrics(rows[0]))
     pct, free = details["pct_utilized"], details["free_mb"]
+    capacity = details["est_capacity_mb"]
     if details["access"] != "READWRITE":
         return EvalOutcome(EvalStatus.UNKNOWN, f"Pool {pool} lacks READWRITE access.", details)
+    if capacity is None or capacity <= 0:
+        return EvalOutcome(
+            EvalStatus.UNKNOWN, f"Pool {pool} has no usable positive capacity.", details
+        )
     if pct is None or (min_free_mb is not None and free is None):
         return EvalOutcome(EvalStatus.UNKNOWN, f"Missing or invalid metrics for {pool}.", details)
     if pct > max_pct_utilized or (min_free_mb is not None and free < min_free_mb):
@@ -1253,7 +1265,10 @@ def monitored_msg_numbers(
             or any(type(n) is not int or n < 0 for n in numbers)
         ):
             raise StorageProtectConfigError("Message numbers must be nonnegative integers.")
-    return sorted(set(msg_numbers).difference(excluded))
+    active = sorted(set(msg_numbers).difference(excluded))
+    if not active:
+        raise StorageProtectConfigError("All msg_numbers are excluded by exclude_msg_numbers.")
+    return active
 
 
 def evaluate_activity_log_alerts(
@@ -1432,6 +1447,12 @@ def evaluate_capacity(
                 }
             )
     over = sum(r["over_threshold"] is True for r in pool_rows)
+    unknown_util = sum(r["pct_utilized"] is None for r in pool_rows)
+    passed = (
+        True
+        if max_pct_utilized is None
+        else (over == 0 and unknown_util == 0 and len(pool_rows) > 0)
+    )
     summary = {
         "schema_version": 1,
         "pool_count": len(pool_rows),
@@ -1439,9 +1460,9 @@ def evaluate_capacity(
         "total_est_capacity_mb": _total_mb(pool_rows, "est_capacity_mb"),
         "total_auditocc_mb": _total_mb(node_rows, "total_mb"),
         "pools_over_threshold": over,
-        "pools_unknown_utilization": sum(r["pct_utilized"] is None for r in pool_rows),
+        "pools_unknown_utilization": unknown_util,
         "pools_unknown_capacity": sum(r["est_capacity_mb"] is None for r in pool_rows),
-        "passed": over == 0,
+        "passed": passed,
     }
     return summary, pool_rows + node_rows
 
@@ -1479,13 +1500,17 @@ def evaluate_node_governance(
         )
     locked_count = sum(r["locked"] for r in rows)
     unassociated_count = sum(r["unassociated"] for r in rows)
+    empty_domain = domain is not None and len(rows) == 0
     summary = {
         "schema_version": 1,
         "total_nodes": len(rows),
         "locked_nodes": locked_count,
         "unassociated_nodes": unassociated_count,
+        "empty_domain": empty_domain,
         "passed": not (
-            (fail_on_locked and locked_count) or (fail_on_unassociated and unassociated_count)
+            (fail_on_locked and locked_count)
+            or (fail_on_unassociated and unassociated_count)
+            or (empty_domain and (fail_on_locked or fail_on_unassociated))
         ),
         "report_rows": len(rows),
     }

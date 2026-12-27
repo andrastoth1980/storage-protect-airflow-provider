@@ -226,6 +226,29 @@ def test_node_freshness_start_after_end_and_exact_boundary_and_dst() -> None:
     assert cross_fold.status is EvalStatus.UNKNOWN
     assert cross_fold.details["reasons"] == ["dst_ambiguous"]
 
+    # Clock skew tolerance: +90s in the future is accepted (healthy), +180s is UNKNOWN.
+    skew_ok = evaluate_node_freshness(
+        nodes,
+        _spaces(("APP01", "/", "EXT4", "2026-12-26 11:00:00", "2026-12-26 12:01:30", 1)),
+        node_name="APP01",
+        filespaces=None,
+        now=NOW,
+        max_age=timedelta(hours=24),
+        server_timezone="UTC",
+    )
+    assert skew_ok.status is EvalStatus.SUCCESS
+    skew_too_far = evaluate_node_freshness(
+        nodes,
+        _spaces(("APP01", "/", "EXT4", "2026-12-26 11:00:00", "2026-12-26 12:03:00", 1)),
+        node_name="APP01",
+        filespaces=None,
+        now=NOW,
+        max_age=timedelta(hours=24),
+        server_timezone="UTC",
+    )
+    assert skew_too_far.status is EvalStatus.UNKNOWN
+    assert skew_too_far.details["reasons"] == ["future_timestamp"]
+
 
 def test_node_freshness_check_json_roundtrip() -> None:
     check = checks.NodeFreshnessCheck(

@@ -215,7 +215,7 @@ def test_recorded_null_backup_date_means_wait() -> None:
     )
     outcome = evaluate_db_backup(database, now=NOW, max_age=DAY, server_timezone=ZONE)
     assert outcome.status is EvalStatus.WAIT
-    assert outcome.reason == "No full database backup is recorded."
+    assert outcome.reason == "No database backup is recorded."
 
 
 def _vm(*rows: list[Any]) -> EvalStatus:

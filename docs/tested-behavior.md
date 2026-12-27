@@ -26,6 +26,18 @@ Legend: **Live-tested** (verified against real IBM Storage Protect 8.1.27 & 8.2.
 | `StorageProtectDbBackupSensor` (`DB.LAST_BACKUP_DATE`: updated by both `FULL` and `INCREMENTAL`, not `DBSNAPSHOT`) | Sync + Deferrable | Sync (`reschedule`) | Live-tested |
 | `StorageProtectEventSensor` (`EVENTS` + `resolve_from_associations`) | Sync + Deferrable | Sync (`reschedule`) | Live-tested |
 | `StorageProtectBackupFreshnessSensor` (VMware `\FULL\` SQL columns) | SQL columns live | SQL columns live | Success path: Synthetic-only |
+| `StorageProtectNodeBackupFreshnessSensor` & `StorageProtectCoverageAuditOperator` | 8.2.3 live | 8.2.3 live | Live-tested (8.2.3) |
+| `StorageProtectCapacityReportOperator` (`STGPOOLS` + `AUDITOCC`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Live-tested |
+| `StorageProtectStgpoolUsageSensor` (`STGPOOLS`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Live-tested |
+| `StorageProtectServerHealthOperator` (`COLUMNS`-gated cert check) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Live-tested |
+| `StorageProtectCertificateExpirySensor` (`COLUMNS`-gated) | 8.1.27 (`UNKNOWN`) & 8.2.3 | 8.1.27 (`UNKNOWN`) & 8.2.3 | Live-tested |
+| `StorageProtectNodeGovernanceAuditOperator` (`NODES` + `ASSOCIATIONS`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Live-tested |
+| `StorageProtectVolumeErrorSensor` (`STGPOOLS` + `VOLUMES`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Live-tested |
+| `StorageProtectRecoveryLogUsageSensor` (`LOG`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Live-tested |
+| `StorageProtectDbSpaceSensor` (`DBSPACE`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Live-tested |
+| `StorageProtectAdminPrivilegeAuditOperator` (`ADMINS`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Live-tested |
+| `StorageProtectActivityLogAlertSensor` (`ACTLOG GROUP BY msgno`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Live-tested |
+| `StorageProtectFileScratchHeadroomSensor` (`STGPOOLS` + `DEVCLASSES`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Live-tested |
 | Static Airflow 3 `Asset` / Airflow 2.11 `Dataset` `outlets=[...]` | Sync + Deferrable | Sync | Unit-tested |
 | Write / admin operations (`BACKUP DB`, etc.) | Rejected in v0.1 | Rejected in v0.1 | Unsupported (v0.3 roadmap) |
 | Windows / AIX `dsmadmc`, SSH transport, MFA admin accounts | N/A | Unsupported | Unsupported |

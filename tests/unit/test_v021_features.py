@@ -161,6 +161,12 @@ def test_evaluate_stgpool_usage_matrix() -> None:
     )
     assert null_pct.status is EvalStatus.UNKNOWN
 
+    zero_cap = evaluate_stgpool_usage(
+        _pools(("ARCHIVEPOOL", "PRIMARY", "DISK", "READWRITE", 0.0, 0.0)),
+        stgpool_name="ARCHIVEPOOL",
+    )
+    assert zero_cap.status is EvalStatus.UNKNOWN
+
 
 # ---------------------------------------------------------------------------
 # CertificateExpiry evaluator (including DST ambiguity)
@@ -268,6 +274,17 @@ def test_evaluate_capacity_and_null_handling() -> None:
     assert s_null["total_est_capacity_mb"] is None
     assert s_null["pools_unknown_capacity"] == 1
 
+    # Threshold policy MUST fail on unknown utilization or 0 matching pools.
+    s_unknown_util, _ = evaluate_capacity(
+        [_pools(("FILEPOOL01", "PRIMARY", "FILEDEV", "READWRITE", None, 1000.0))],
+        [],
+        max_pct_utilized=80.0,
+    )
+    assert s_unknown_util["passed"] is False
+
+    s_empty, _ = evaluate_capacity([], [], max_pct_utilized=80.0)
+    assert s_empty["passed"] is False
+
 
 def test_evaluate_node_governance_matrix() -> None:
     nodes = _gov_nodes(
@@ -290,6 +307,13 @@ def test_evaluate_node_governance_matrix() -> None:
 
     with pytest.raises(StorageProtectProtocolError):
         evaluate_node_governance(_gov_nodes(("APP01", "PROD", "MAYBE")), _assocs())
+
+    # Typo / empty domain with strict policy MUST fail rather than silently pass.
+    s_empty_dom, _ = evaluate_node_governance(
+        nodes, assocs, domain_name="NO_SUCH_DOMAIN", fail_on_locked=True
+    )
+    assert s_empty_dom["empty_domain"] is True
+    assert s_empty_dom["passed"] is False
 
 
 def test_evaluate_server_health_and_unsupported_cert() -> None:
@@ -393,7 +417,7 @@ def test_v021_exports_and_operators_and_sensors(
     cap_report.write_text("old", encoding="utf-8")
     if sys.platform != "win32":
         cap_report.chmod(0o644)
-    with pytest.raises(AirflowFailException, match="1 pool"):
+    with pytest.raises(AirflowFailException, match="over_threshold=1"):
         StorageProtectCapacityReportOperator(
             task_id="cap",
             max_pct_utilized=80.0,
@@ -464,6 +488,10 @@ def test_v021_exports_and_operators_and_sensors(
             return CommandResult(
                 columns=("TABNAME", "COLNAME"), rows=[["STATUS", "CERTIFICATE_EXPIRE_DATE"]]
             )
+        if " from stgpools" in sql and "pct_utilized" not in sql:
+            return CommandResult(
+                columns=("STGPOOL_NAME", "ACCESS"), rows=[["FILEPOOL01", "READWRITE"]]
+            )
         if " from stgpools" in sql:
             return _pools(("FILEPOOL01", "PRIMARY", "FILEDEV", "READWRITE", 20.0, 1000.0))
         if "certificate_expire_date" in sql:
@@ -491,3 +519,42 @@ def test_v021_exports_and_operators_and_sensors(
         lazy = _LazyEvents()
         assert sensor_obj.poke({"outlet_events": lazy}) is True
         assert lazy[outlet].extra["check"] == expected_check
+
+    # VolumeErrorCheck on a nonexistent pool MUST fail (never false SUCCESS).
+    missing_chk = checks.VolumeErrorCheck(stgpool_name="NO_SUCH_POOL")
+    missing_out = checks.run_check(
+        missing_chk,
+        lambda sql, *, expected_columns=None: CommandResult(
+            columns=("STGPOOL_NAME", "ACCESS"), rows=[]
+        ),
+    )
+    assert missing_out.status is EvalStatus.FAILURE
+
+    # Lowercase pool name normalizes consistently for both populated and empty pools.
+    def fake_lower_populated(sql: str, *, expected_columns: int | None = None) -> CommandResult:
+        if " from stgpools" in sql:
+            assert "FILEPOOL01" in sql
+            return CommandResult(
+                columns=("STGPOOL_NAME", "ACCESS"), rows=[["FILEPOOL01", "READWRITE"]]
+            )
+        assert "FILEPOOL01" in sql
+        return _volumes(("/tsm/bad.bfs", "FILEPOOL01", "READWRITE", "YES", 0, 0))
+
+    assert (
+        checks.run_check(
+            checks.VolumeErrorCheck(stgpool_name="filepool01"), fake_lower_populated
+        ).status
+        is EvalStatus.FAILURE
+    )
+
+    def fake_lower_empty(sql: str, *, expected_columns: int | None = None) -> CommandResult:
+        if " from stgpools" in sql:
+            return CommandResult(
+                columns=("STGPOOL_NAME", "ACCESS"), rows=[["EMPTYPOOL", "READWRITE"]]
+            )
+        return _volumes()
+
+    assert (
+        checks.run_check(checks.VolumeErrorCheck(stgpool_name="emptypool"), fake_lower_empty).status
+        is EvalStatus.SUCCESS
+    )

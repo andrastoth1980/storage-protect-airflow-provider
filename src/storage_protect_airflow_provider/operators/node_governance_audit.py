@@ -87,6 +87,7 @@ class StorageProtectNodeGovernanceAuditOperator(BaseOperator):
         if not summary["passed"]:
             raise AirflowFailException(
                 f"Node governance policy failed (locked={summary['locked_nodes']}, "
-                f"unassociated={summary['unassociated_nodes']})."
+                f"unassociated={summary['unassociated_nodes']}, "
+                f"empty_domain={summary['empty_domain']})."
             )
         return summary
