@@ -99,7 +99,13 @@ class StorageProtectCapacityReportOperator(BaseOperator):
         with fail_without_retry_on_auth_error():
             pools = [hook.execute(sql, expected_columns=len(STGPOOL_COLUMNS)) for sql in pool_sql]
             nodes = [hook.execute(sql, expected_columns=len(AUDITOCC_COLUMNS)) for sql in node_sql]
-        summary, rows = evaluate_capacity(pools, nodes, max_pct_utilized=self.max_pct_utilized)
+        summary, rows = evaluate_capacity(
+            pools,
+            nodes,
+            max_pct_utilized=self.max_pct_utilized,
+            expected_pools=self.stgpool_names,
+            expected_nodes=self.node_names,
+        )
         if self.output_path is not None:
             write_report_atomic(self.output_path, self.output_format, rows, _REPORT_COLUMNS)
         summary.update(
@@ -111,6 +117,8 @@ class StorageProtectCapacityReportOperator(BaseOperator):
         if not summary["passed"]:
             raise AirflowFailException(
                 f"Capacity policy failed (pools={summary['pool_count']}, "
+                f"missing_pools={summary['missing_pools']}, "
+                f"missing_nodes={summary['missing_nodes']}, "
                 f"over_threshold={summary['pools_over_threshold']}, "
                 f"unknown_utilization={summary['pools_unknown_utilization']}, "
                 f"max_pct_utilized={self.max_pct_utilized})."

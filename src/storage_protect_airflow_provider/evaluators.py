@@ -1416,6 +1416,8 @@ def evaluate_capacity(
     occupancy: Sequence[CommandResult],
     *,
     max_pct_utilized: float | None = None,
+    expected_pools: Sequence[str] | None = None,
+    expected_nodes: Sequence[str] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Normalize each batch independently, including reordered REST headers."""
     if max_pct_utilized is not None:
@@ -1446,17 +1448,35 @@ def evaluate_capacity(
                     **{key.lower(): _nonnegative(row[key]) for key in AUDITOCC_COLUMNS[1:]},
                 }
             )
+    seen_pools = {r["stgpool_name"] for r in pool_rows if r["stgpool_name"]}
+    seen_nodes = {r["node_name"] for r in node_rows if r["node_name"]}
+    missing_pools = (
+        sorted({_required_name(p, "stgpool_names item") for p in expected_pools} - seen_pools)
+        if expected_pools is not None
+        else []
+    )
+    missing_nodes = (
+        sorted({_required_name(n, "node_names item") for n in expected_nodes} - seen_nodes)
+        if expected_nodes is not None
+        else []
+    )
+    missing_rows: list[dict[str, Any]] = [
+        {"record_type": "missing_stgpool", "stgpool_name": name} for name in missing_pools
+    ] + [{"record_type": "missing_auditocc", "node_name": name} for name in missing_nodes]
     over = sum(r["over_threshold"] is True for r in pool_rows)
     unknown_util = sum(r["pct_utilized"] is None for r in pool_rows)
-    passed = (
+    threshold_ok = (
         True
         if max_pct_utilized is None
         else (over == 0 and unknown_util == 0 and len(pool_rows) > 0)
     )
+    passed = threshold_ok and not missing_pools and not missing_nodes
     summary = {
         "schema_version": 1,
         "pool_count": len(pool_rows),
         "node_count": len(node_rows),
+        "missing_pools": missing_pools,
+        "missing_nodes": missing_nodes,
         "total_est_capacity_mb": _total_mb(pool_rows, "est_capacity_mb"),
         "total_auditocc_mb": _total_mb(node_rows, "total_mb"),
         "pools_over_threshold": over,
@@ -1464,7 +1484,7 @@ def evaluate_capacity(
         "pools_unknown_capacity": sum(r["est_capacity_mb"] is None for r in pool_rows),
         "passed": passed,
     }
-    return summary, pool_rows + node_rows
+    return summary, pool_rows + node_rows + missing_rows
 
 
 def evaluate_node_governance(
@@ -1604,6 +1624,7 @@ def evaluate_server_health(
     fail_on_volume_errors: bool = True,
     check_certificate_expiry: bool = True,
     min_certificate_days: float = 30.0,
+    clock_skew_tolerance: timedelta = timedelta(minutes=2),
 ) -> dict[str, Any]:
     """Combine the independent snapshot queries into a bounded health summary."""
     now_utc = to_utc(now, None)
@@ -1619,15 +1640,18 @@ def evaluate_server_health(
         backup, later = _parse_both_folds(databases[0]["LAST_BACKUP_DATE"], server_timezone)
     except (StorageProtectConfigError, StorageProtectProtocolError):
         backup = later = None
-    age = (now_utc - backup).total_seconds() / 3600 if backup is not None else None
+    age = max(0.0, (now_utc - backup).total_seconds() / 3600) if backup is not None else None
+    latest_allowed = now_utc + clock_skew_tolerance
     if max_db_backup_age_hours is not None and (
-        age is None or age > max_db_backup_age_hours or later is None or later > now_utc
+        age is None or age > max_db_backup_age_hours or later is None or later > latest_allowed
     ):
         issues.append("db_backup")
     pool_rows = _records(pools, STGPOOL_COLUMNS)
     unavailable = [
         _name(row["STGPOOL_NAME"]) for row in pool_rows if _name(row["ACCESS"]) != "READWRITE"
     ]
+    if fail_on_pool_access and not pool_rows:
+        issues.append("no_pools")
     if fail_on_pool_access and unavailable:
         issues.append("pool_access")
     volume = evaluate_volume_errors(volumes)

@@ -285,6 +285,20 @@ def test_evaluate_capacity_and_null_handling() -> None:
     s_empty, _ = evaluate_capacity([], [], max_pct_utilized=80.0)
     assert s_empty["passed"] is False
 
+    # Requested pools or nodes missing from the server response MUST fail and appear in report.
+    s_missing, missing_rows = evaluate_capacity(
+        [_pools(("FILEPOOL01", "PRIMARY", "FILEDEV", "READWRITE", 20.0, 1000.0))],
+        [_auditocc(("APP01", 10.0, 0.0, 0.0, 0.0, 0.0, 10.0))],
+        expected_pools=["FILEPOOL01", "MISSING_POOL"],
+        expected_nodes=["APP01", "MISSING_NODE"],
+    )
+    assert s_missing["passed"] is False
+    assert s_missing["pool_count"] == 1
+    assert s_missing["missing_pools"] == ["MISSING_POOL"]
+    assert s_missing["missing_nodes"] == ["MISSING_NODE"]
+    assert {"record_type": "missing_stgpool", "stgpool_name": "MISSING_POOL"} in missing_rows
+    assert {"record_type": "missing_auditocc", "node_name": "MISSING_NODE"} in missing_rows
+
 
 def test_evaluate_node_governance_matrix() -> None:
     nodes = _gov_nodes(
@@ -346,6 +360,44 @@ def test_evaluate_server_health_and_unsupported_cert() -> None:
         "volume_errors",
         "certificate_expiry",
     }
+
+    # DB backup timestamp slightly ahead of local clock (+90s) is accepted; +180s fails.
+    skew_ok = evaluate_server_health(
+        _status(("SP01", 8, 2, 3, 0, 30)),
+        _db(("TSMDB1", (NOW + timedelta(seconds=90)).strftime("%Y-%m-%d %H:%M:%S"))),
+        _pools(("FILEPOOL01", "PRIMARY", "FILEDEV", "READWRITE", 10.0, 1000.0)),
+        _volumes(),
+        None,
+        now=NOW,
+        server_timezone="UTC",
+    )
+    assert skew_ok["healthy"] is True
+    assert skew_ok["db_backup"]["age_hours"] == 0.0
+
+    skew_bad = evaluate_server_health(
+        _status(("SP01", 8, 2, 3, 0, 30)),
+        _db(("TSMDB1", (NOW + timedelta(seconds=180)).strftime("%Y-%m-%d %H:%M:%S"))),
+        _pools(("FILEPOOL01", "PRIMARY", "FILEDEV", "READWRITE", 10.0, 1000.0)),
+        _volumes(),
+        None,
+        now=NOW,
+        server_timezone="UTC",
+    )
+    assert skew_bad["healthy"] is False
+    assert "db_backup" in skew_bad["issues"]
+
+    # Zero pools returned MUST be reported unhealthy when fail_on_pool_access is enabled.
+    no_pools = evaluate_server_health(
+        _status(("SP01", 8, 2, 3, 0, 30)),
+        _db(("TSMDB1", recent)),
+        _pools(),
+        _volumes(),
+        None,
+        now=NOW,
+        server_timezone="UTC",
+    )
+    assert no_pools["healthy"] is False
+    assert "no_pools" in no_pools["issues"]
 
 
 def test_recorded_823_stgpools_rest_and_cli_parity() -> None:

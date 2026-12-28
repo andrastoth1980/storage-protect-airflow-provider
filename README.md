@@ -45,7 +45,7 @@ Independent, **read-only** provider for Apache Airflow® that queries and monito
 | `StorageProtectVolumeErrorSensor` | Verifies the requested pool exists and checks `VOLUMES` access, `ERROR_STATE`, and read/write error limits |
 | `StorageProtectRecoveryLogUsageSensor` | Waits for sufficient active recovery log space (`LOG`) |
 | `StorageProtectDbSpaceSensor` | Waits until every database filesystem (`DBSPACE`) meets `max_pct_utilized` and `min_free_mb` |
-| `StorageProtectActivityLogAlertSensor` | Monitors bounded server-side `ACTLOG` `GROUP BY msgno` alert counts (no `MESSAGE` column; returns `UNKNOWN` on DST-ambiguous windows) |
+| `StorageProtectActivityLogAlertSensor` | Monitors bounded server-side `ACTLOG` `GROUP BY msgno` alert counts (no `MESSAGE` column). On autumn DST fall-back nights, it intentionally returns `UNKNOWN` for roughly 3 hours around the repeated hour (with a 60-minute lookback) rather than risking a false `SUCCESS` from an inverted or ambiguous local-time window |
 | `StorageProtectFileScratchHeadroomSensor` | Waits for free `FILE` storage-pool scratch quota (`scope="scratch_quota_only"`) |
 | `StorageProtectSensorTrigger` | Async trigger behind `deferrable=True` of the sensors |
 
