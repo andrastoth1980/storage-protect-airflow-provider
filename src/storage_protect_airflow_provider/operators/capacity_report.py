@@ -1,6 +1,6 @@
 # Copyright 2026 storage-protect-airflow-provider contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Report capacity and occupancy. Only measured utilization above the limit fails policy."""
+"""Report capacity and occupancy; fails on missing targets or threshold/unknown violations."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def _queries(
 
 
 class StorageProtectCapacityReportOperator(BaseOperator):
-    """Report capacity and occupancy. Only measured utilization above the limit fails policy."""
+    """Report capacity and occupancy; fails on missing targets or threshold/unknown violations."""
 
     template_fields: Sequence[str] = (
         "node_names",

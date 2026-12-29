@@ -31,6 +31,7 @@ from storage_protect_airflow_provider.operators._report import (
     write_report_atomic,
 )
 from storage_protect_airflow_provider.result import CommandResult
+from storage_protect_airflow_provider.schema import execute_confirm_empty
 from storage_protect_airflow_provider.sql import build_in_batches
 from storage_protect_airflow_provider.validation import validate_identifier, validate_timeout
 
@@ -241,13 +242,13 @@ class StorageProtectCoverageAuditOperator(BaseOperator):
         with fail_without_retry_on_auth_error():
             server_timezone = hook.get_server_timezone()
             for sql in node_batches:
-                res = hook.execute(sql, expected_columns=len(NODE_COLUMNS))
+                res = execute_confirm_empty(hook.execute, sql, len(NODE_COLUMNS))
                 node_rows.extend(_records(res, NODE_COLUMNS))
             for sql in space_batches:
-                res = hook.execute(sql, expected_columns=len(FILESPACE_COLUMNS))
+                res = execute_confirm_empty(hook.execute, sql, len(FILESPACE_COLUMNS))
                 space_rows.extend(_records(res, FILESPACE_COLUMNS))
             for sql in assoc_batches:
-                res = hook.execute(sql, expected_columns=len(AUDIT_ASSOCIATION_COLUMNS))
+                res = execute_confirm_empty(hook.execute, sql, len(AUDIT_ASSOCIATION_COLUMNS))
                 assoc_rows.extend(_records(res, AUDIT_ASSOCIATION_COLUMNS))
         audit_finished = datetime.now(UTC)
 

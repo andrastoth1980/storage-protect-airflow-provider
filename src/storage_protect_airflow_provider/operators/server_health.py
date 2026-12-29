@@ -24,12 +24,14 @@ from storage_protect_airflow_provider.evaluators import (
 )
 from storage_protect_airflow_provider.hooks.storage_protect import StorageProtectHook
 from storage_protect_airflow_provider.result import CommandResult
-from storage_protect_airflow_provider.schema import has_columns
+from storage_protect_airflow_provider.schema import execute_confirm_empty, has_columns
 from storage_protect_airflow_provider.sql import build_select
 
 # SQL negation avoids the administrative client's redirection character.
 _VOLUME_FILTER = (
-    "not (access='READWRITE') or error_state='YES' or not (read_errors=0) or not (write_errors=0)"
+    "access is null or not (access='READWRITE') or error_state is null or error_state='YES' "
+    "or read_errors is null or not (read_errors=0) "
+    "or write_errors is null or not (write_errors=0)"
 )
 
 
@@ -75,8 +77,8 @@ class StorageProtectServerHealthOperator(BaseOperator):
         def query(
             columns: tuple[str, ...], table: str, conditions: Sequence[str] = ()
         ) -> CommandResult:
-            return hook.execute(
-                build_select(columns, table, conditions), expected_columns=len(columns)
+            return execute_confirm_empty(
+                hook.execute, build_select(columns, table, conditions), len(columns)
             )
 
         with fail_without_retry_on_auth_error():

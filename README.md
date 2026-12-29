@@ -33,7 +33,7 @@ Independent, **read-only** provider for Apache Airflow® that queries and monito
 | `StorageProtectHook` | Runs `SELECT` and `QUERY` commands through the REST API or `dsmadmc` |
 | `StorageProtectQueryOperator` | Returns the rows of a short query as XCom |
 | `StorageProtectExportOperator` | Streams a large `SELECT` to a CSV or JSON Lines file (`dsmadmc` only) |
-| `StorageProtectCoverageAuditOperator` | Audits backup freshness and optional schedule membership for an expected set of nodes (adaptive `IN` batches + optional atomic report) |
+| `StorageProtectCoverageAuditOperator` | Audits backup freshness and optional schedule membership for an expected set of nodes (adaptive `IN` batches + optional atomic report). A running or interrupted backup (`START > END`) reports `unknown` (`unfinished_backup`) even when the previous `BACKUP_END` is still fresh |
 | `StorageProtectCapacityReportOperator` | Reports `STGPOOLS` and `AUDITOCC` capacity/occupancy with optional `max_pct_utilized` policy (fails on unknown utilization or 0 pools when threshold is set) |
 | `StorageProtectServerHealthOperator` | Single read-only health snapshot (`STATUS`, `DB`, `STGPOOLS`, `VOLUMES`, `COLUMNS`-gated `CERTIFICATE_EXPIRE_DATE`) |
 | `StorageProtectNodeGovernanceAuditOperator` | Audits locked nodes (`NODES.LOCKED='YES'`) and nodes without schedule associations in an optional domain |

@@ -21,6 +21,7 @@ from storage_protect_airflow_provider.operators._report import (
     validate_report_format,
     write_report_atomic,
 )
+from storage_protect_airflow_provider.schema import execute_confirm_empty
 from storage_protect_airflow_provider.sql import build_select
 
 _REPORT_COLUMNS = (
@@ -66,9 +67,10 @@ class StorageProtectAdminPrivilegeAuditOperator(BaseOperator):
             transport_override=self.transport,
         )
         with fail_without_retry_on_auth_error():
-            admins = hook.execute(
+            admins = execute_confirm_empty(
+                hook.execute,
                 build_select(ADMIN_PRIVILEGE_COLUMNS, "admins"),
-                expected_columns=len(ADMIN_PRIVILEGE_COLUMNS),
+                len(ADMIN_PRIVILEGE_COLUMNS),
             )
         summary, rows = evaluate_admin_privileges(
             admins,
@@ -82,7 +84,8 @@ class StorageProtectAdminPrivilegeAuditOperator(BaseOperator):
         summary["output_path"] = self.output_path
         if not summary["passed"]:
             raise AirflowFailException(
-                f"Administrator policy failed (unexpected={summary['unexpected_system_admins']}, "
+                f"Administrator policy failed (empty_admins={summary['empty_admins']}, "
+                f"unexpected={summary['unexpected_system_admins']}, "
                 f"locked={summary['locked_admins']}, "
                 f"missing MFA={summary['mfa_missing_system_admins']})."
             )

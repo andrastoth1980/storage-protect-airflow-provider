@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import logging
 import os
-import select
+import selectors
 import signal
 import subprocess
 import sys
@@ -156,12 +156,14 @@ class ClientProcess:
             return
         descriptor = self._process.stdout.fileno()
         pending = b""
-        while select.select([descriptor], [], [], self._seconds_left())[0]:
-            chunk = os.read(descriptor, 65536)
-            if not chunk:
-                break
-            *complete, pending = (pending + chunk).split(b"\n")
-            yield from complete
+        with selectors.DefaultSelector() as selector:
+            selector.register(descriptor, selectors.EVENT_READ)
+            while selector.select(timeout=self._seconds_left()):
+                chunk = os.read(descriptor, 65536)
+                if not chunk:
+                    break
+                *complete, pending = (pending + chunk).split(b"\n")
+                yield from complete
         if pending:
             yield pending
 

@@ -1932,11 +1932,13 @@ def evaluate_volume_errors(
         checked += 1
         reads = _error_count(row["READ_ERRORS"], "READ_ERRORS")
         writes = _error_count(row["WRITE_ERRORS"], "WRITE_ERRORS")
-        if reads is None or writes is None:
+        error_state = _name(row["ERROR_STATE"])
+        access = _name(row["ACCESS"])
+        if reads is None or writes is None or error_state not in ("YES", "NO") or not access:
             unknown += 1
         if (
-            (require_readwrite and _name(row["ACCESS"]) != "READWRITE")
-            or _name(row["ERROR_STATE"]) == "YES"
+            (require_readwrite and access and access != "READWRITE")
+            or error_state == "YES"
             or (reads is not None and reads > max_read_errors)
             or (writes is not None and writes > max_write_errors)
         ):
@@ -2085,17 +2087,19 @@ def evaluate_node_governance(
         )
     locked_count = sum(r["locked"] for r in rows)
     unassociated_count = sum(r["unassociated"] for r in rows)
-    empty_domain = domain is not None and len(rows) == 0
+    empty_nodes = len(rows) == 0
+    empty_domain = domain is not None and empty_nodes
     summary = {
         "schema_version": 1,
         "total_nodes": len(rows),
         "locked_nodes": locked_count,
         "unassociated_nodes": unassociated_count,
         "empty_domain": empty_domain,
+        "empty_nodes": empty_nodes,
         "passed": not (
             (fail_on_locked and locked_count)
             or (fail_on_unassociated and unassociated_count)
-            or (empty_domain and (fail_on_locked or fail_on_unassociated))
+            or (empty_nodes and (fail_on_locked or fail_on_unassociated))
         ),
         "report_rows": len(rows),
     }
@@ -2157,6 +2161,7 @@ def evaluate_admin_privileges(
     locked_count = sum(r["locked"] for r in rows)
     unexpected_count = sum(r["unexpected_system_admin"] for r in rows)
     missing_count = sum(r["mfa_missing_system_admin"] for r in rows)
+    empty_admins = len(rows) == 0
     summary = {
         "schema_version": 1,
         "total_admins": len(rows),
@@ -2165,8 +2170,10 @@ def evaluate_admin_privileges(
         "unexpected_system_admin_names": unexpected_names,
         "locked_admins": locked_count,
         "mfa_missing_system_admins": missing_count,
+        "empty_admins": empty_admins,
         "passed": not (
-            (fail_on_unexpected_system_admin and unexpected_count)
+            empty_admins
+            or (fail_on_unexpected_system_admin and unexpected_count)
             or (fail_on_locked and locked_count)
             or (require_mfa_for_system and missing_count)
         ),

@@ -533,7 +533,7 @@ class StgpoolDirectoryCheck(Check):
                     {"schema_version": 1, "check": self.kind, "stgpool_name": pool},
                 )
         else:
-            pools = yield (
+            pools = yield from _confirm_empty(
                 build_filtered_select(STGPOOL_TYPE_COLUMNS, "stgpools", "stgpool_name", None),
                 len(STGPOOL_TYPE_COLUMNS),
             )

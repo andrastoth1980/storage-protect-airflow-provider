@@ -240,6 +240,14 @@ def test_evaluate_volume_errors_matrix() -> None:
     )
     assert bad_count.status is EvalStatus.UNKNOWN
 
+    # NULL ERROR_STATE or ACCESS MUST yield UNKNOWN (never silently healthy).
+    null_err_state = evaluate_volume_errors(
+        _volumes(("/tsm/v1.bfs", "FILEPOOL01", "READWRITE", None, 0, 0))
+    )
+    assert null_err_state.status is EvalStatus.UNKNOWN
+    null_access = evaluate_volume_errors(_volumes(("/tsm/v1.bfs", "FILEPOOL01", None, "NO", 0, 0)))
+    assert null_access.status is EvalStatus.UNKNOWN
+
 
 # ---------------------------------------------------------------------------
 # Capacity & NodeGovernance evaluators
@@ -328,6 +336,11 @@ def test_evaluate_node_governance_matrix() -> None:
     )
     assert s_empty_dom["empty_domain"] is True
     assert s_empty_dom["passed"] is False
+
+    # Zero NODES rows even WITHOUT domain_name MUST fail under strict policy.
+    s_empty_all, _ = evaluate_node_governance(_gov_nodes(), _assocs(), fail_on_unassociated=True)
+    assert s_empty_all["empty_nodes"] is True
+    assert s_empty_all["passed"] is False
 
 
 def test_evaluate_server_health_and_unsupported_cert() -> None:

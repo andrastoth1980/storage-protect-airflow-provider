@@ -281,8 +281,12 @@ def test_invalid_configuration(options: dict[str, Any]) -> None:
 
 def test_scheme_must_agree_with_use_https() -> None:
     assert build_base_url("oc.test", use_https=False) == "http://oc.test:11090"
-    assert build_base_url("http://oc.test") == "http://oc.test:11090"
-    for host, use_https in (("http://oc.test", True), ("https://oc.test", False)):
+    assert build_base_url("http://oc.test", use_https=False) == "http://oc.test:11090"
+    for host, use_https in (
+        ("http://oc.test", None),
+        ("http://oc.test", True),
+        ("https://oc.test", False),
+    ):
         with pytest.raises(StorageProtectConfigError):
             build_base_url(host, use_https=use_https)
 

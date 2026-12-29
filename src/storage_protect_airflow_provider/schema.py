@@ -46,6 +46,16 @@ class ColumnProbe:
         }.intersection(self.columns)
 
 
+def execute_confirm_empty(
+    execute: Callable[..., CommandResult], sql: str, expected_columns: int
+) -> CommandResult:
+    """Execute a read and re-issue it once if empty (guards against lock-conflict ANR2034E)."""
+    result = execute(sql, expected_columns=expected_columns)
+    if not result.rows:
+        result = execute(sql, expected_columns=expected_columns)
+    return result
+
+
 def has_columns(
     execute: Callable[..., CommandResult],
     table_name: str,
@@ -61,7 +71,7 @@ def has_columns(
     if cache is not None and key in cache:
         return cache[key].copy()
     sql, width = probe.query()
-    found = probe.present(execute(sql, expected_columns=width))
+    found = probe.present(execute_confirm_empty(execute, sql, width))
     if cache is not None:
         cache[key] = found.copy()
     return found

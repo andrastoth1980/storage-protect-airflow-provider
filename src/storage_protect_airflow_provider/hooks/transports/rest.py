@@ -67,6 +67,10 @@ def build_base_url(host: str, port: int | None = None, *, use_https: bool | None
         )
     if use_https is not None and use_https != (url.scheme == "https"):
         raise StorageProtectConfigError("use_https contradicts the scheme of the host.")
+    if url.scheme == "http" and use_https is not False:
+        raise StorageProtectConfigError(
+            "Unencrypted http:// requires explicit use_https=false in connection extra."
+        )
     for number in (url_port, port):
         if number is not None and not 1 <= number <= 65535:
             raise StorageProtectConfigError(f"Invalid port: {number}.")

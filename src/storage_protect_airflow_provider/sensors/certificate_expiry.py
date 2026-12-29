@@ -15,8 +15,8 @@ from storage_protect_airflow_provider.sensors._base import StorageProtectBaseSen
 class StorageProtectCertificateExpirySensor(StorageProtectBaseSensor):
     """Require a certificate with at least the specified remaining lifetime.
 
-    Servers without STATUS.CERTIFICATE_EXPIRE_DATE propagate the command error.
-    An absent or unreadable timestamp in a successful response yields UNKNOWN.
+    Servers without STATUS.CERTIFICATE_EXPIRE_DATE return UNKNOWN after a COLUMNS check.
+    An absent or unreadable timestamp in a successful response also yields UNKNOWN.
     """
 
     template_fields: Sequence[str] = ("transport",)

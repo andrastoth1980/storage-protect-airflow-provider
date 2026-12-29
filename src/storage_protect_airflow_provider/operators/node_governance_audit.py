@@ -22,6 +22,7 @@ from storage_protect_airflow_provider.operators._report import (
     validate_report_format,
     write_report_atomic,
 )
+from storage_protect_airflow_provider.schema import execute_confirm_empty
 from storage_protect_airflow_provider.sql import build_filtered_select
 
 _REPORT_COLUMNS = ("node_name", "domain_name", "locked", "unassociated")
@@ -71,8 +72,10 @@ class StorageProtectNodeGovernanceAuditOperator(BaseOperator):
             transport_override=self.transport,
         )
         with fail_without_retry_on_auth_error():
-            nodes = hook.execute(node_sql, expected_columns=len(GOVERNANCE_NODE_COLUMNS))
-            associations = hook.execute(assoc_sql, expected_columns=len(AUDIT_ASSOCIATION_COLUMNS))
+            nodes = execute_confirm_empty(hook.execute, node_sql, len(GOVERNANCE_NODE_COLUMNS))
+            associations = execute_confirm_empty(
+                hook.execute, assoc_sql, len(AUDIT_ASSOCIATION_COLUMNS)
+            )
         summary, rows = evaluate_node_governance(
             nodes,
             associations,

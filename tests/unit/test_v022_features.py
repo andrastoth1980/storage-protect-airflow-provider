@@ -369,6 +369,13 @@ def test_evaluate_admin_privileges_handles_included_with_system() -> None:
     assert by_name["ADMIN"]["ssl_required"] == "Default"
     assert by_name["ROGUE"]["locked"] is True
 
+    # Zero ADMINS rows MUST fail even with relaxed flags (server always has >= 1 admin).
+    empty_adm, _ = evaluate_admin_privileges(
+        CommandResult(columns=ADMIN_PRIVILEGE_COLUMNS, rows=[])
+    )
+    assert empty_adm["empty_admins"] is True
+    assert empty_adm["passed"] is False
+
 
 # ---------------------------------------------------------------------------
 # Checks JSON roundtrip & SQL safety
