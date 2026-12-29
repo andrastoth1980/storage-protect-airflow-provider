@@ -20,10 +20,13 @@ if TYPE_CHECKING:
     )
     from storage_protect_airflow_provider.sensors import (
         StorageProtectActivityLogAlertSensor,
+        StorageProtectAdminEventSensor,
         StorageProtectCertificateExpirySensor,
+        StorageProtectDamagedDataSensor,
         StorageProtectDbSpaceSensor,
         StorageProtectFileScratchHeadroomSensor,
         StorageProtectRecoveryLogUsageSensor,
+        StorageProtectStgpoolDirectorySensor,
         StorageProtectStgpoolUsageSensor,
         StorageProtectVolumeErrorSensor,
     )
@@ -33,6 +36,9 @@ __all__ = [
     "get_provider_info",
     "StorageProtectAdminPrivilegeAuditOperator",
     "StorageProtectActivityLogAlertSensor",
+    "StorageProtectAdminEventSensor",
+    "StorageProtectDamagedDataSensor",
+    "StorageProtectStgpoolDirectorySensor",
     "StorageProtectDbSpaceSensor",
     "StorageProtectFileScratchHeadroomSensor",
     "StorageProtectRecoveryLogUsageSensor",
@@ -119,6 +125,9 @@ def get_provider_info() -> dict[str, Any]:
                 "python-modules": [
                     "storage_protect_airflow_provider.sensors.event",
                     "storage_protect_airflow_provider.sensors.activity_log_alert",
+                    "storage_protect_airflow_provider.sensors.admin_event",
+                    "storage_protect_airflow_provider.sensors.damaged_data",
+                    "storage_protect_airflow_provider.sensors.stgpool_directory",
                     "storage_protect_airflow_provider.sensors.db_space",
                     "storage_protect_airflow_provider.sensors.file_scratch_headroom",
                     "storage_protect_airflow_provider.sensors.recovery_log_usage",

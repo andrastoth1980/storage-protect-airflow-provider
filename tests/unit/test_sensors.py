@@ -361,7 +361,8 @@ def test_process_completed(server: FakeServer, code: str) -> None:
     assert _process().poke(CONTEXT) is True
     assert server.queries[1] == (
         "select date_time,msgno,process,message from actlog "
-        "where '2026-12-24 07:00:00'<=date_time and msgno in (984,985,986) and process=28"
+        "where '2026-12-24 07:00:00'<=date_time and msgno in (984,985,986) "
+        "and message like '%28%'"
     )
 
 

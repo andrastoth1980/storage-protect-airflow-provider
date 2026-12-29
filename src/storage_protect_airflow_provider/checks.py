@@ -12,14 +12,19 @@ from __future__ import annotations
 import dataclasses
 import time
 from collections.abc import Awaitable, Callable, Generator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
 from storage_protect_airflow_provider.evaluators import (
     ACTLOG_ALERT_COLUMNS,
     ACTLOG_COLUMNS,
+    ADMIN_EVENT_COLUMNS,
+    ADMIN_SCHEDULE_COLUMNS,
+    ARCHIVE_LOG_COLUMNS,
     CERT_STATUS_COLUMNS,
+    CONTAINER_COLUMNS,
+    DAMAGED_FILES_COLUMNS,
     DB_ACTLOG_COLUMNS,
     DB_BACKUP_COLUMNS,
     DB_COMPLETION_MSGNOS,
@@ -33,16 +38,27 @@ from storage_protect_airflow_provider.evaluators import (
     PROCESS_COMPLETION_MSGNOS,
     PROCESS_START_MSGNO,
     RECOVERY_LOG_COLUMNS,
+    SCHEDULED_COMMAND_MSGNOS,
     STATUS_RETENTION_COLUMNS,
     STGPOOL_COLUMNS,
+    STGPOOL_DIRECTORY_COLUMNS,
+    STGPOOL_TYPE_COLUMNS,
     VM_BACKUP_COLUMNS,
     VM_FILESPACE_PREFIX,
     VM_RESTORE_POINT_HL_NAME,
     VOLUME_COLUMNS,
+    AdminRun,
     EvalOutcome,
     EvalStatus,
+    admin_command_mode,
+    admin_schedule_command,
+    container_pool_problem,
+    directory_pools,
     evaluate_activity_log_alerts,
+    evaluate_admin_event,
+    evaluate_archive_log_usage,
     evaluate_certificate_expiry,
+    evaluate_damaged_data,
     evaluate_db_backup,
     evaluate_db_backup_actlog,
     evaluate_db_space,
@@ -51,11 +67,14 @@ from storage_protect_airflow_provider.evaluators import (
     evaluate_node_freshness,
     evaluate_process,
     evaluate_recovery_log_usage,
+    evaluate_stgpool_directories,
     evaluate_stgpool_usage,
     evaluate_vm_freshness,
     evaluate_volume_errors,
     is_process_running,
+    link_admin_processes,
     monitored_msg_numbers,
+    parse_admin_runs,
 )
 from storage_protect_airflow_provider.exceptions import StorageProtectConfigError
 from storage_protect_airflow_provider.result import CommandResult
@@ -83,6 +102,14 @@ Steps = Generator[Query, CommandResult, EvalOutcome]
 
 _GRACE_POLL_SECONDS = 10.0
 CHECK_SCHEMA_VERSION = 1
+
+
+def _confirm_empty(sql: str, width: int) -> Generator[Query, CommandResult, CommandResult]:
+    """Re-issue a read once on an empty result to guard against lock-conflict ANR2034E."""
+    result = yield sql, width
+    if not result.rows:
+        result = yield sql, width
+    return result
 
 
 @dataclass
@@ -142,16 +169,16 @@ class ProcessCheck(Check):
         criteria = self._criteria()
         msgnos = ",".join(map(str, (PROCESS_START_MSGNO, *PROCESS_COMPLETION_MSGNOS)))
         # Built first, so a missing time zone is reported before anything is sent.
+        # Do not filter on ACTLOG.PROCESS (sub-processes can log the parent's closing
+        # message under their own ID) and do not set an upper bound (long processes).
+        actlog_conditions = [
+            time_lower_bound("date_time", criteria["start_time"], self.server_timezone),
+            f"msgno in ({msgnos})",
+        ]
+        if self.process_id < 1000:
+            actlog_conditions.append(f"message like '%{self.process_id}%'")
         actlog_query = (
-            build_select(
-                ACTLOG_COLUMNS,
-                "actlog",
-                [
-                    time_lower_bound("date_time", criteria["start_time"], self.server_timezone),
-                    f"msgno in ({msgnos})",
-                    f"process={self.process_id}",
-                ],
-            ),
+            build_select(ACTLOG_COLUMNS, "actlog", actlog_conditions),
             len(ACTLOG_COLUMNS),
         )
         if self.disappeared_ts is None:
@@ -348,7 +375,9 @@ class NodeFreshnessCheck(Check):
     def steps(self) -> Steps:
         node = validate_identifier(self.node_name, "node_name").upper()
         condition = f"node_name='{node}'"
-        nodes = yield build_select(NODE_COLUMNS, "nodes", [condition]), len(NODE_COLUMNS)
+        nodes = yield from _confirm_empty(
+            build_select(NODE_COLUMNS, "nodes", [condition]), len(NODE_COLUMNS)
+        )
         spaces = yield (
             build_select(FILESPACE_COLUMNS, "filespaces", [condition]),
             len(FILESPACE_COLUMNS),
@@ -412,7 +441,7 @@ class StgpoolUsageCheck(Check):
     def steps(self) -> Steps:
         pool = validate_identifier(self.stgpool_name, "stgpool_name")
         sql = build_filtered_select(STGPOOL_COLUMNS, "stgpools", "stgpool_name", pool)
-        pools = yield sql, len(STGPOOL_COLUMNS)
+        pools = yield from _confirm_empty(sql, len(STGPOOL_COLUMNS))
         return evaluate_stgpool_usage(
             pools,
             stgpool_name=pool,
@@ -423,17 +452,300 @@ class StgpoolUsageCheck(Check):
 
 @dataclass
 class RecoveryLogUsageCheck(Check):
-    """Check recovery log utilization and free space."""
+    """Check the active recovery log and, on request, the file system of the archive log."""
 
     kind: ClassVar[str] = "recovery_log_usage"
     max_pct_utilized: float = 80.0
     min_free_mb: float | None = None
+    check_archive_log: bool = False
+    archive_max_pct_utilized: float | None = None
+    archive_min_free_mb: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data = super().to_dict()
+        # A triggerer that still runs the previous version accepts the default check.
+        for name in ("check_archive_log", "archive_max_pct_utilized", "archive_min_free_mb"):
+            if data[name] is None or data[name] is False:
+                del data[name]
+        return data
 
     def steps(self) -> Steps:
+        if not isinstance(self.check_archive_log, bool):
+            raise StorageProtectConfigError("check_archive_log must be a boolean.")
+        if not self.check_archive_log and (
+            self.archive_max_pct_utilized is not None or self.archive_min_free_mb is not None
+        ):
+            raise StorageProtectConfigError("The archive_* limits need check_archive_log=True.")
         log = yield build_select(RECOVERY_LOG_COLUMNS, "log"), len(RECOVERY_LOG_COLUMNS)
-        return evaluate_recovery_log_usage(
+        active = evaluate_recovery_log_usage(
             log, max_pct_utilized=self.max_pct_utilized, min_free_mb=self.min_free_mb
         )
+        if not self.check_archive_log:
+            return active
+        probe = ColumnProbe("LOG", ARCHIVE_LOG_COLUMNS)
+        found = probe.present((yield probe.query()))
+        if found != set(ARCHIVE_LOG_COLUMNS):
+            archive = EvalOutcome(
+                EvalStatus.UNKNOWN, "The LOG table has no archive log columns on this server."
+            )
+        else:
+            rows = yield build_select(ARCHIVE_LOG_COLUMNS, "log"), len(ARCHIVE_LOG_COLUMNS)
+            archive = evaluate_archive_log_usage(
+                rows,
+                max_pct_utilized=(
+                    80.0 if self.archive_max_pct_utilized is None else self.archive_max_pct_utilized
+                ),
+                min_free_mb=self.archive_min_free_mb,
+            )
+        details = {**active.details, "archive_log": dict(archive.details)}
+        # UNKNOWN is final and must not be hidden behind waiting for the other log.
+        for status in (EvalStatus.UNKNOWN, EvalStatus.WAIT):
+            reasons = [o.reason for o in (active, archive) if o.status is status]
+            if reasons:
+                return EvalOutcome(status, " ".join(reasons), details)
+        return EvalOutcome(
+            EvalStatus.SUCCESS, "Active and archive log space is sufficient.", details
+        )
+
+
+@dataclass
+class StgpoolDirectoryCheck(Check):
+    """Check every directory of one or of all directory-container pools."""
+
+    kind: ClassVar[str] = "stgpool_directory"
+    stgpool_name: str | None = None
+    max_pct_utilized: float = 85.0
+    min_free_mb: float | None = None
+    require_readwrite: bool = True
+
+    def steps(self) -> Steps:
+        pool: str | None = None
+        if self.stgpool_name is not None:
+            pool = validate_identifier(self.stgpool_name, "stgpool_name").upper()
+            pools = yield from _confirm_empty(
+                build_filtered_select(STGPOOL_TYPE_COLUMNS, "stgpools", "stgpool_name", pool),
+                len(STGPOOL_TYPE_COLUMNS),
+            )
+            if not pools.rows:
+                return EvalOutcome(
+                    EvalStatus.FAILURE,
+                    f"Storage pool {pool} does not exist.",
+                    {"schema_version": 1, "check": self.kind, "stgpool_name": pool},
+                )
+        else:
+            pools = yield (
+                build_filtered_select(STGPOOL_TYPE_COLUMNS, "stgpools", "stgpool_name", None),
+                len(STGPOOL_TYPE_COLUMNS),
+            )
+        directories = yield from _confirm_empty(
+            build_filtered_select(STGPOOL_DIRECTORY_COLUMNS, "stgpool_dirs", "stgpool_name", pool),
+            len(STGPOOL_DIRECTORY_COLUMNS),
+        )
+        return evaluate_stgpool_directories(
+            directories,
+            stgpool_name=pool,
+            expected_pools=directory_pools(pools),
+            max_pct_utilized=self.max_pct_utilized,
+            min_free_mb=self.min_free_mb,
+            require_readwrite=self.require_readwrite,
+        )
+
+
+@dataclass
+class DamagedDataCheck(Check):
+    """Look for damage that the server has already recorded."""
+
+    kind: ClassVar[str] = "damaged_data"
+    stgpool_name: str
+    server_timezone: str | None = None
+
+    def steps(self) -> Steps:
+        pool = validate_identifier(self.stgpool_name, "stgpool_name").upper()
+        pools = yield from _confirm_empty(
+            build_filtered_select(STGPOOL_TYPE_COLUMNS, "stgpools", "stgpool_name", pool),
+            len(STGPOOL_TYPE_COLUMNS),
+        )
+        problem = container_pool_problem(pools, stgpool_name=pool)
+        if problem is not None:
+            return problem
+        # QUERY DAMAGED TYPE=STATUS is not used: it shows new damage one or two minutes late.
+        damaged = yield (
+            build_select(("COUNT(*) AS CNT",), "damaged_files"),
+            len(DAMAGED_FILES_COLUMNS),
+        )
+        containers = yield from _confirm_empty(
+            build_filtered_select(CONTAINER_COLUMNS, "containers", "stgpool_name", pool),
+            len(CONTAINER_COLUMNS),
+        )
+        return evaluate_damaged_data(
+            damaged, containers, stgpool_name=pool, server_timezone=self.server_timezone
+        )
+
+
+@dataclass
+class AdminEventCheck(Check):
+    """Runs of an administrative schedule, including the background work they started."""
+
+    kind: ClassVar[str] = "admin_event"
+
+    schedule_name: str
+    window_start: str
+    window_end: str
+    min_runs: int
+    accept_started: bool
+    grace_seconds: float
+    server_timezone: str | None
+    # Unix time by which a message was first missing: by "<run>" while its processes are
+    # not found, and by "<process> <start>" while a closing message is not found.
+    missing_since: dict[str, float] = field(default_factory=dict)
+    # Why the last response would be an unknown outcome at the deadline, if it would.
+    unknown_reason: str | None = None
+
+    def _window(self) -> TimeWindow:
+        return TimeWindow(
+            datetime.fromisoformat(self.window_start), datetime.fromisoformat(self.window_end)
+        )
+
+    def _follow(
+        self, run: AdminRun, actlog: CommandResult, missing: dict[str, float]
+    ) -> Generator[Query, CommandResult, EvalOutcome]:
+        """Return the combined outcome of the background processes of one run."""
+        linked = link_admin_processes(
+            actlog, run, schedule_name=self.schedule_name, server_timezone=self.server_timezone
+        )
+        if linked is None:
+            since = self.missing_since.get(run.key, time.time())
+            if time.time() - since >= self.grace_seconds:
+                return EvalOutcome(
+                    EvalStatus.UNKNOWN, "its background process was not found in ACTLOG"
+                )
+            missing[run.key] = since
+            return EvalOutcome(EvalStatus.WAIT, "looking for its background process in ACTLOG")
+        outcomes = []
+        for process_id, started in linked:
+            key = f"{process_id} {started.isoformat()}"
+            process = ProcessCheck(
+                process_id=process_id,
+                start_time=started.isoformat(),
+                start_tolerance_seconds=300.0,
+                grace_seconds=self.grace_seconds,
+                process_name=None,
+                server_timezone=self.server_timezone,
+                disappeared_ts=self.missing_since.get(key),
+            )
+            outcome = yield from process.steps()
+            if outcome.status is EvalStatus.WAIT and process.disappeared_ts is not None:
+                missing[key] = process.disappeared_ts
+            outcomes.append(outcome)
+        for status in (EvalStatus.FAILURE, EvalStatus.UNKNOWN, EvalStatus.WAIT):
+            reasons = [outcome.reason for outcome in outcomes if outcome.status is status]
+            if reasons:
+                return EvalOutcome(status, " ".join(reasons))
+        return EvalOutcome(EvalStatus.SUCCESS, " ".join(outcome.reason for outcome in outcomes))
+
+    def steps(self) -> Steps:
+        self.unknown_reason = None
+        schedule = validate_identifier(self.schedule_name, "schedule_name").upper()
+        window = self._window()
+        schedules = yield from _confirm_empty(
+            build_filtered_select(
+                ADMIN_SCHEDULE_COLUMNS, "admin_schedules", "schedule_name", schedule
+            ),
+            len(ADMIN_SCHEDULE_COLUMNS),
+        )
+        current = admin_schedule_command(
+            schedules, schedule_name=schedule, server_timezone=self.server_timezone
+        )
+        if current is None:
+            return EvalOutcome(
+                EvalStatus.FAILURE,
+                f"Administrative schedule {schedule} does not exist.",
+                {"schema_version": 1, "check": self.kind, "schedule_name": schedule},
+            )
+        command, command_changed = current
+        mode = admin_command_mode(command)
+        events = yield (
+            build_select(
+                ADMIN_EVENT_COLUMNS,
+                "events",
+                [
+                    f"schedule_name='{schedule}'",
+                    time_lower_bound("scheduled_start", window.start_utc, self.server_timezone),
+                    time_upper_bound("scheduled_start", window.end_utc, self.server_timezone),
+                ],
+            ),
+            len(ADMIN_EVENT_COLUMNS),
+        )
+        runs = parse_admin_runs(
+            events,
+            schedule_name=schedule,
+            window=window,
+            server_timezone=self.server_timezone,
+        )
+        if runs is None:
+            return EvalOutcome(
+                EvalStatus.UNKNOWN,
+                "Daylight saving time makes it unclear whether a run belongs to the window.",
+                {"schema_version": 1, "check": self.kind, "schedule_name": schedule},
+            )
+
+        background = [r for r in runs if r.needs_process(mode, self.accept_started)]
+        processes: dict[str, EvalOutcome] = {}
+        missing: dict[str, float] = {}
+        starts = [r.actual_start for r in background if r.actual_start is not None]
+        ends = [r.completed for r in background if r.completed is not None]
+        actlog = CommandResult(columns=(), rows=[])
+        if starts and ends:
+            command_msgnos = ",".join(map(str, SCHEDULED_COMMAND_MSGNOS))
+            actlog = yield (
+                build_select(
+                    ACTLOG_COLUMNS,
+                    "actlog",
+                    [
+                        time_lower_bound("date_time", min(starts), self.server_timezone),
+                        time_upper_bound("date_time", max(ends), self.server_timezone),
+                        "originator='SERVER'",
+                        f"(msgno={PROCESS_START_MSGNO} or (msgno in ({command_msgnos}) "
+                        f"and message like '%{schedule}%'))",
+                    ],
+                ),
+                len(ACTLOG_COLUMNS),
+            )
+        for run in background:
+            processes[run.key] = yield from self._follow(run, actlog, missing)
+        self.missing_since = missing
+
+        def evaluate(deadline_reached: bool) -> EvalOutcome:
+            return evaluate_admin_event(
+                runs,
+                schedule_name=schedule,
+                mode=mode,
+                command_changed=command_changed,
+                deadline_reached=deadline_reached,
+                min_runs=self.min_runs,
+                accept_started=self.accept_started,
+                processes=processes,
+            )
+
+        # The deadline only matters for responses that would be unknown then.
+        late = evaluate(deadline_reached=True)
+        if late.status is not EvalStatus.UNKNOWN:
+            return late
+        now = evaluate(deadline_reached=False)
+        if now.status is EvalStatus.WAIT:
+            self.unknown_reason = f"{late.reason} {dict(late.details)}"
+        return now
+
+    def short_delay(self) -> float | None:
+        if not self.missing_since:
+            return None
+        left = min(self.missing_since.values()) + self.grace_seconds - time.time()
+        return min(_GRACE_POLL_SECONDS, max(0.0, left))
+
+    def at_deadline(self) -> EvalOutcome | None:
+        if self.unknown_reason is None:
+            return None
+        return EvalOutcome(EvalStatus.UNKNOWN, self.unknown_reason)
 
 
 @dataclass
@@ -463,7 +775,7 @@ class FileScratchHeadroomCheck(Check):
     def steps(self) -> Steps:
         pool = validate_identifier(self.stgpool_name, "stgpool_name")
         sql = build_filtered_select(FILE_SCRATCH_COLUMNS, "stgpools", "stgpool_name", pool)
-        pools = yield sql, len(FILE_SCRATCH_COLUMNS)
+        pools = yield from _confirm_empty(sql, len(FILE_SCRATCH_COLUMNS))
         devclasses = yield build_select(DEVCLASS_COLUMNS, "devclasses"), len(DEVCLASS_COLUMNS)
         return evaluate_file_scratch_headroom(
             pools,
@@ -536,7 +848,7 @@ class ActivityLogAlertCheck(Check):
             + " group by msgno"
         )
         validate_command(sql, transport="dsmadmc")
-        actlog = yield sql, len(ACTLOG_ALERT_COLUMNS)
+        actlog = yield from _confirm_empty(sql, len(ACTLOG_ALERT_COLUMNS))
         return evaluate_activity_log_alerts(
             actlog,
             msg_numbers=self.msg_numbers,
@@ -596,7 +908,7 @@ class VolumeErrorCheck(Check):
             pool_sql = build_filtered_select(
                 ("STGPOOL_NAME", "ACCESS"), "stgpools", "stgpool_name", pool
             )
-            pool_res = yield pool_sql, 2
+            pool_res = yield from _confirm_empty(pool_sql, 2)
             if not pool_res.rows:
                 return EvalOutcome(
                     EvalStatus.FAILURE,
@@ -612,7 +924,7 @@ class VolumeErrorCheck(Check):
                     },
                 )
         sql = build_filtered_select(VOLUME_COLUMNS, "volumes", "stgpool_name", pool)
-        volumes = yield sql, len(VOLUME_COLUMNS)
+        volumes = yield from _confirm_empty(sql, len(VOLUME_COLUMNS))
         return evaluate_volume_errors(
             volumes,
             stgpool_name=pool,
@@ -637,6 +949,9 @@ _CHECK_TYPES: dict[str, type[Check]] = {
         FileScratchHeadroomCheck,
         CertificateExpiryCheck,
         VolumeErrorCheck,
+        StgpoolDirectoryCheck,
+        AdminEventCheck,
+        DamagedDataCheck,
     )
 }
 

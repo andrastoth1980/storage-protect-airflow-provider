@@ -33,8 +33,8 @@ _COMPLETION_STATE_PATTERN = re.compile(
     r"\bcompletion\s+state(?:\s+of)?\s+([A-Za-z]+)\b", re.IGNORECASE
 )
 
-# Codes that represent "no matching rows / no active process" rather than a failure.
-NO_MATCH_CODES: frozenset[str] = frozenset({"ANR2034E", "ANR0944E", "ANS1302E"})
+# Codes that represent "no matching rows / no active process / no jobs" rather than a failure.
+NO_MATCH_CODES: frozenset[str] = frozenset({"ANR2034E", "ANR0944E", "ANR0213E", "ANS1302E"})
 
 # Codes indicating authentication, authorization, or TLS strict-mode failure (do NOT retry).
 AUTH_FAILURE_CODES: frozenset[str] = frozenset({"ANS1592E", "ANS1051I", "ANR2035E"})

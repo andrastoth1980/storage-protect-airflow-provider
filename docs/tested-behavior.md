@@ -13,6 +13,8 @@ representations.
 ## 1. Feature Verification Matrix
 
 Legend: **Live-tested** (verified against real IBM Storage Protect 8.1.27 & 8.2.3 lab servers) ·
+**Replayed** (decisions checked on responses recorded from both lab servers; the sensor itself has not
+run against a live server) ·
 **Synthetic-only** (covered by unit tests, not yet confirmed against real vCenter / hardware) ·
 **Unsupported** (intentionally out of scope in v0.1).
 
@@ -34,6 +36,10 @@ Legend: **Live-tested** (verified against real IBM Storage Protect 8.1.27 & 8.2.
 | `StorageProtectNodeGovernanceAuditOperator` (`NODES` + `ASSOCIATIONS`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Live-tested |
 | `StorageProtectVolumeErrorSensor` (`STGPOOLS` + `VOLUMES`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Live-tested |
 | `StorageProtectRecoveryLogUsageSensor` (`LOG`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Live-tested |
+| `StorageProtectRecoveryLogUsageSensor(check_archive_log=True)` (`LOG.ARCHLOG_*`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Replayed |
+| `StorageProtectStgpoolDirectorySensor` (`STGPOOL_DIRS`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Replayed |
+| `StorageProtectAdminEventSensor` (`ADMIN_SCHEDULES` + `EVENTS` + `ACTLOG`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Replayed |
+| `StorageProtectDamagedDataSensor` (`DAMAGED_FILES` + `CONTAINERS`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Replayed; pool type (`STGPOOLS.STG_TYPE`), `PENDING` and read-only: Synthetic-only |
 | `StorageProtectDbSpaceSensor` (`DBSPACE`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Live-tested |
 | `StorageProtectAdminPrivilegeAuditOperator` (`ADMINS`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Live-tested |
 | `StorageProtectActivityLogAlertSensor` (`ACTLOG GROUP BY msgno`) | 8.1.27 & 8.2.3 | 8.1.27 & 8.2.3 | Live-tested |
@@ -125,3 +131,27 @@ Comparing `COLUMNS` across `NODES`, `FILESPACES`, `ASSOCIATIONS`, `ACTLOG`, `VOL
   - Subdirectory-scoped incremental client backups leave `FILESPACES.BACKUP_START` and
     `BACKUP_END` as `NULL`; IBM Storage Protect updates those timestamps only on full-filespace
     incremental backups.
+
+### 3.5. Administrative schedules, storage pool directories and damaged data
+
+Both versions and both transports behaved the same.
+
+- **`WAIT=NO` hides failures:** the event of a scheduled `BACKUP DB ... WAIT=NO` became `Completed`
+  with `RESULT=0` about one second after the start, although the process ended with `FAILURE`. With
+  `WAIT=YES` the same failure gave `Failed` with `RESULT=4`.
+- **Administrative events** are in `EVENTS` with `DOMAIN_NAME` and `NODE_NAME` set to `NULL`. The
+  command is in `ADMIN_SCHEDULES.COMMAND`.
+- **Link between a schedule and its process:** `ANR2750I Starting scheduled command <name> (...)` and
+  `ANR0984I Process <n> ...` end with the same `(SESSION: <n>)`. Process and session numbers start
+  again after a server restart, so the time must match, too.
+- **A pool hides the state of its directories:** `STGPOOLS` still showed `READWRITE` and 0 %
+  utilization while one of two directories was read-only, unavailable or full.
+- **`STGPOOL_DIRS.ACCESS` is a setting:** it stayed `READWRITE` after the file system was remounted
+  read-only in Linux. An unmounted file system had `TOTAL_SPACE_MB=0`.
+- **Damage is only visible after `AUDIT CONTAINER`:** an overwritten container stayed `AVAILABLE`, but
+  its file appeared in `DAMAGED_FILES`. A container whose file was missing became `UNAVAILABLE`. The
+  audit process itself ended with `SUCCESS` in both cases.
+- **`SELECT COUNT(*) FROM damaged_files`** returns an explicit `0` without damage. `QUERY DAMAGED
+  <pool> TYPE=STATUS` showed new damage one to two minutes late, so the provider does not use it.
+- **`STGPOOLS.POOLTYPE` was `NULL`** for every pool. `STG_TYPE` was `DEVCLASS` for classic pools; IBM
+  documents `DIRECTORY` and `CLOUD` for container pools.

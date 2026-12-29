@@ -106,7 +106,10 @@ def test_process_ambiguous_or_unreadable_closing_message() -> None:
     twice = _cli(_log(_closing()), _log(_closing("FAILURE")))
     assert _process(twice) is EvalStatus.FAILURE
     assert _process(_cli(_log("ANR0985I translated text"))) is EvalStatus.UNKNOWN
-    assert _process(_cli(_log(_closing(number=5)))) is EvalStatus.UNKNOWN
+    # Under 6/b, another process's closing message (e.g. parent 5 logged under child 28)
+    # is skipped: WAIT before grace expires, UNKNOWN once grace expires.
+    assert _process(_cli(_log(_closing(number=5)))) is EvalStatus.WAIT
+    assert _process(_cli(_log(_closing(number=5))), grace_expired=True) is EvalStatus.UNKNOWN
 
 
 def test_process_name_guards_against_reused_number() -> None:

@@ -17,6 +17,9 @@ Independent, **read-only** provider for Apache Airflow® that queries and monito
 >   JSON Lines on backed-up objects), the SQL columns of all sensors, and the full decision paths of
 >   the **process**, **database backup** (real full `BACKUP DB`), and **event** (real scheduled
 >   client backups, including `resolve_from_associations=True`) sensors.
+> - **Checked against recorded responses only:** the storage pool directory, administrative
+>   schedule, damaged data and archive log checks. Their decisions were replayed on answers recorded
+>   from both versions and both transports, but the sensors have not run against a live server.
 > - **Not yet confirmed live:** the success path of the VMware VM freshness sensor (requires vCenter
 >   / Data Protection for VMware; covered by tests with synthetic data) and large production servers.
 >
@@ -35,17 +38,20 @@ Independent, **read-only** provider for Apache Airflow® that queries and monito
 | `StorageProtectServerHealthOperator` | Single read-only health snapshot (`STATUS`, `DB`, `STGPOOLS`, `VOLUMES`, `COLUMNS`-gated `CERTIFICATE_EXPIRE_DATE`) |
 | `StorageProtectNodeGovernanceAuditOperator` | Audits locked nodes (`NODES.LOCKED='YES'`) and nodes without schedule associations in an optional domain |
 | `StorageProtectAdminPrivilegeAuditOperator` | Audits `ADMINS` effective privileges (including `"** Included with system privilege **"`) and MFA/lock status without exposing contact details |
-| `StorageProtectProcessSensor` | Waits for a background process and checks its closing message (`ANR0985I` / `ANR0986I`) |
-| `StorageProtectEventSensor` | Waits until a client schedule has completed on every expected node |
+| `StorageProtectProcessSensor` | Waits for a background process and checks its closing message (`ANR0985I` / `ANR0986I`) matched by process ID inside the message text. Tracks completion state only — not skipped file counts (`ANR0230I` / `ANR0812I`) and not data integrity after `AUDIT CONTAINER` |
+| `StorageProtectEventSensor` | Waits until a client schedule has completed on every expected node. If a long-running backup skips the next scheduled start inside the window, that `Missed` event fails the sensor |
 | `StorageProtectDbBackupSensor` | Waits for a recent database backup (`DB.LAST_BACKUP_DATE` or type-specific `ACTLOG` `full` / `incr` / `snapshot` / `any` with retention proof) |
 | `StorageProtectNodeBackupFreshnessSensor` | Waits for recent full-filespace incremental backups on regular OS filesystems of a node |
 | `StorageProtectBackupFreshnessSensor` | Waits for a recent restore point of a VMware VM |
 | `StorageProtectStgpoolUsageSensor` | Waits until a writable storage pool with positive capacity meets `max_pct_utilized` and `min_free_mb` |
 | `StorageProtectCertificateExpirySensor` | Checks `STATUS.CERTIFICATE_EXPIRE_DATE` (`COLUMNS`-gated; returns `UNKNOWN` on SP 8.1.27) |
 | `StorageProtectVolumeErrorSensor` | Verifies the requested pool exists and checks `VOLUMES` access, `ERROR_STATE`, and read/write error limits |
-| `StorageProtectRecoveryLogUsageSensor` | Waits for sufficient active recovery log space (`LOG`) |
+| `StorageProtectStgpoolDirectorySensor` | Checks `ACCESS` and free space of every storage pool directory (`STGPOOL_DIRS`), which the totals of the pool hide |
+| `StorageProtectDamagedDataSensor` | Fails if the server knows about damaged files (`DAMAGED_FILES`, whole server) or unavailable containers (`CONTAINERS`, one pool) |
+| `StorageProtectAdminEventSensor` | Waits for the runs of an administrative schedule and follows the background process of commands without `WAIT=YES` |
+| `StorageProtectRecoveryLogUsageSensor` | Waits for sufficient active recovery log space (`LOG`), and with `check_archive_log=True` also for the file system of the archive log |
 | `StorageProtectDbSpaceSensor` | Waits until every database filesystem (`DBSPACE`) meets `max_pct_utilized` and `min_free_mb` |
-| `StorageProtectActivityLogAlertSensor` | Monitors bounded server-side `ACTLOG` `GROUP BY msgno` alert counts (no `MESSAGE` column). On autumn DST fall-back nights, it intentionally returns `UNKNOWN` for roughly 3 hours around the repeated hour (with a 60-minute lookback) rather than risking a false `SUCCESS` from an inverted or ambiguous local-time window |
+| `StorageProtectActivityLogAlertSensor` | Monitors bounded server-side `ACTLOG` `GROUP BY msgno` alert counts (no `MESSAGE` column; filtered to `ORIGINATOR='SERVER'` to avoid `ANE`/`ANR` number collisions such as `ANE4197I` vs `ANR4197E`). On autumn DST fall-back nights, it intentionally returns `UNKNOWN` for roughly 3 hours around the repeated hour (with a 60-minute lookback) rather than risking a false `SUCCESS` from an inverted or ambiguous local-time window |
 | `StorageProtectFileScratchHeadroomSensor` | Waits for free `FILE` storage-pool scratch quota (`scope="scratch_quota_only"`) |
 | `StorageProtectSensorTrigger` | Async trigger behind `deferrable=True` of the sensors |
 
@@ -256,6 +262,43 @@ StorageProtectProcessSensor(
 `start_tolerance_seconds` (default 300) earlier. A process that disappears without a closing message
 within `grace_seconds` (default 60) fails the task as an unknown outcome.
 
+### Wait for an administrative schedule
+
+```python
+StorageProtectAdminEventSensor(
+    task_id="nightly_db_snapshot",
+    schedule_name="NIGHTLY_DB_SNAPSHOT",
+    window_start="{{ data_interval_end - macros.timedelta(hours=24) }}",
+    window_end="{{ data_interval_end }}",
+    deferrable=True,
+)
+```
+
+For a command without `WAIT=YES`, the server reports `Completed` as soon as the work has started,
+even if it fails a minute later. What the sensor does depends on the command of the schedule:
+
+| Command | A `Completed` event means |
+| --- | --- |
+| with `WAIT=YES` | Success |
+| without it (`WAIT=NO` is the default) | The sensor finds the process in `ACTLOG` and waits for its closing message. If it cannot find the process, the outcome is unknown |
+| `RUN <script>`, or routed to other servers | Unknown: the real result is not visible |
+
+`accept_started=True` accepts `Completed` in all three cases. It only proves that the command was
+started. Only the current command is known, so if the schedule was changed after a run, `WAIT=YES` is
+not proven for that run and the outcome is unknown. If the schedule runs several times in the window, set `min_runs`.
+
+### Check storage pool directories and damaged data
+
+```python
+StorageProtectStgpoolDirectorySensor(
+    task_id="directories_have_space",
+    stgpool_name="DIRPOOL",
+    min_free_mb=500_000,
+)
+
+StorageProtectDamagedDataSensor(task_id="no_known_damage", stgpool_name="DIRPOOL")
+```
+
 ### Trigger downstream DAGs with Airflow Assets (Airflow 3) / Datasets (Airflow 2.11)
 
 Standard static `outlets` work out of the box on all sensors, including `deferrable=True` (the
@@ -333,6 +376,19 @@ window. The VM sensor finds a restore point, but it cannot prove that the VM can
   (or `backup_type="incr" | "snapshot" | "any"`) for strict type-specific `ACTLOG` verification
   (`ANR4550I`/`ANR4551I`/`ANR4558I`) with retention coverage checking (requires `server_timezone`).
   VM names with spaces or special characters are not supported.
+- **Storage pool directories:** `ACCESS` is a setting of the server, not a write test. A file system
+  that became read-only in Linux still shows `READWRITE`. An unmounted one shows a total size of 0,
+  which the sensor reports as a failure. Directories on the same file system report the same free
+  space, so the sensor compares each directory by itself and never adds the values.
+- **Damaged data:** success means "no known damage", not that the data is intact. The server learns
+  about damage from `AUDIT CONTAINER` or a failed read, so check `oldest_last_audit_utc` and
+  `never_audited_containers` in the details, too. A successful `AUDIT CONTAINER` process does not
+  mean that it found no damage. `DAMAGED_FILES` has no pool name, so its count covers the whole
+  server. Only `UNAVAILABLE` containers fail the check; `PENDING` (waiting for deletion) and
+  read-only containers are only counted. The exact SQL text of these two states has not been
+  observed live; any other text is an unknown outcome. The sensor reads one row for each container
+  of the pool.
+- **Archive log:** the values cover the whole file system, including files of other programs.
 - **Invalid UTF-8 in `dsmadmc` output:** invalid byte sequences are replaced with the Unicode
   replacement character (`U+FFFD`) and a warning is logged instead of aborting the whole export, so
   legacy non-UTF-8 file names do not fail a bulk table export. Original raw bytes of those invalid
