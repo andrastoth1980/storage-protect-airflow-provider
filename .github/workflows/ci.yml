@@ -96,7 +96,7 @@ jobs:
         run: |
           tar -tzf dist/*.tar.gz | cut -d/ -f2 | sort -u > /tmp/contents.txt
           cat /tmp/contents.txt
-          if grep -vxE 'src|tests|docs|README\.md|LICENSE|SECURITY\.md|CONTRIBUTING\.md|pyproject\.toml|PKG-INFO|\.gitignore' /tmp/contents.txt; then
+          if grep -vxE 'src|tests|docs|README\.md|CHANGELOG\.md|LICENSE|SECURITY\.md|CONTRIBUTING\.md|pyproject\.toml|PKG-INFO|\.gitignore' /tmp/contents.txt; then
             echo 'Unexpected files in the sdist.'
             exit 1
           fi

@@ -15,7 +15,7 @@ body:
     attributes:
       label: Provider version
       description: Version or commit
-      placeholder: 0.1.0.dev0
+      placeholder: 0.1.0
     validations:
       required: true
   - type: input

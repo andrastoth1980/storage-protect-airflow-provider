@@ -8,8 +8,7 @@ Independent, **read-only** provider for Apache Airflow® that queries and monito
 > of International Business Machines Corporation. This is an independent third-party project. It is
 > not endorsed by, sponsored by, or affiliated with The Apache Software Foundation or IBM.
 
-> [!WARNING]
-> **Pre-release (0.1.0.dev0).** Validated in small lab environments with **IBM Storage Protect
+> **Alpha release (0.1.0).** Validated in small lab environments with **IBM Storage Protect
 > 8.1.27 and 8.2.3** (server, Operations Center and Backup-Archive client, and the 8.2.3 server with
 > the 8.1.27 client):
 >
@@ -74,16 +73,17 @@ Airflow 2.11.0, 2.11.2, 3.0.6, and 3.4.1 (Python 3.11–3.13). See
 
 ## Installation
 
-The package is not yet published on PyPI. Install it from a checkout of this repository using the
-official unmodified Airflow constraint file for your Airflow and Python version:
+Install from PyPI using the official unmodified Airflow constraint file for your Airflow and
+Python version:
 
 ```bash
-AIRFLOW_VERSION=2.11.2
-PYTHON_VERSION=3.12
+AIRFLOW_VERSION=3.4.1
+PYTHON_VERSION=3.13
 BASE=https://raw.githubusercontent.com/apache/airflow
 CONSTRAINTS="$BASE/constraints-$AIRFLOW_VERSION/constraints-$PYTHON_VERSION.txt"
 
-pip install -c "$CONSTRAINTS" "apache-airflow==$AIRFLOW_VERSION" .
+pip install -c "$CONSTRAINTS" "apache-airflow==$AIRFLOW_VERSION" \
+  "storage-protect-airflow-provider==0.1.0"
 pip check
 ```
 
@@ -185,7 +185,7 @@ A wrong value is an error; for example `"verify_ssl": "ture"` is not treated as 
 ## Examples
 
 A complete DAG is in
-[`example_rest_and_cli.py`](src/storage_protect_airflow_provider/example_dags/example_rest_and_cli.py).
+[`example_rest_and_cli.py`](https://github.com/andrastoth1980/storage-protect-airflow-provider/blob/main/src/storage_protect_airflow_provider/example_dags/example_rest_and_cli.py).
 
 ### Export a large table
 
@@ -414,8 +414,8 @@ mypy src
 
 Tests of the `dsmadmc` transport run only on Linux, and tests of the hook, operators and sensors need
 Airflow. AI-assisted coding tools were used during development; all code and tests were reviewed and
-verified by the maintainer. See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+verified by the maintainer. See [CONTRIBUTING.md](https://github.com/andrastoth1980/storage-protect-airflow-provider/blob/main/CONTRIBUTING.md) and [SECURITY.md](https://github.com/andrastoth1980/storage-protect-airflow-provider/blob/main/SECURITY.md).
 
 ## License
 
-[Apache License 2.0](LICENSE)
+[Apache License 2.0](https://github.com/andrastoth1980/storage-protect-airflow-provider/blob/main/LICENSE)
