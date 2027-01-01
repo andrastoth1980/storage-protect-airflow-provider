@@ -97,7 +97,17 @@ def test_environment_is_an_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "DSM_SYNTHETIC" not in env
     assert env["DSM_DIR"] == "/opt/tivoli/tsm/client/ba/bin"
     assert env["HOME"]
-    allowed = {"PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "DSM_DIR", "DSM_CONFIG", "DSM_LOG"}
+    allowed = {
+        "PATH",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "DSM_DIR",
+        "DSM_CONFIG",
+        "DSM_LOG",
+    }
     assert set(env) <= allowed
 
 
@@ -108,7 +118,8 @@ def test_client_process_does_not_see_worker_secrets(
     client = fake_client("rows")
     assert _cli(dsmadmc_path=client.path).execute(SELECT).rows
     names = client.call["env_names"]
-    assert "DSM_SYNTHETIC" in names
+    assert "DSM_SYNTHETIC" not in names
+    assert "DSM_DIR" in names
     assert [name for name in names if name.startswith(("AIRFLOW", "AWS", "LD_"))] == []
 
 

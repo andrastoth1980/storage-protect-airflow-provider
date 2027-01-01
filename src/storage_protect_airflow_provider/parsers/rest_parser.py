@@ -317,10 +317,7 @@ def parse_rest_response(status_code: int, body: str) -> CommandResult:
 
     if status_code >= 400:
         # Show the whole body only if it cannot hold data rows.
-        if found.tables or (detail and found.has_unknown_object):
-            excerpt = detail
-        else:
-            excerpt = _excerpt(body)
+        excerpt = detail if found.tables or detail and found.has_unknown_object else _excerpt(body)
         if status_code == 500 and not body.strip():
             excerpt = (
                 "empty response. Possible causes: invalid SQL, missing privilege or a server "
