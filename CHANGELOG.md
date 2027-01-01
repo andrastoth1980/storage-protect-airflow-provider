@@ -2,7 +2,7 @@
 
 All notable changes to `storage-protect-airflow-provider` are documented in this file.
 
-## [0.1.0] - 2026-12-30
+## [0.1.0] - 2027-01-01
 
 Initial public release of the independent, read-only Apache Airflow provider for
 IBM Storage Protect (formerly IBM Spectrum Protect / TSM).
