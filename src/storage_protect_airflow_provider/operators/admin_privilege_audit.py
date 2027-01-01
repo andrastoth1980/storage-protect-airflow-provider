@@ -15,6 +15,7 @@ from storage_protect_airflow_provider._compat import (
 from storage_protect_airflow_provider.evaluators import (
     ADMIN_PRIVILEGE_COLUMNS,
     evaluate_admin_privileges,
+    normalize_allowed_system_admins,
 )
 from storage_protect_airflow_provider.hooks.storage_protect import StorageProtectHook
 from storage_protect_airflow_provider.operators._report import (
@@ -32,7 +33,11 @@ _REPORT_COLUMNS = (
 
 
 class StorageProtectAdminPrivilegeAuditOperator(BaseOperator):
-    """Report administrator privileges before enforcing the selected policies."""
+    """Report administrator privileges before enforcing the selected policies.
+
+    ``fail_on_unexpected_system_admin=True`` requires ``allowed_system_admins``; an empty
+    list permits no system administrators.
+    """
 
     template_fields: Sequence[str] = ("output_path", "transport")
     ui_color = "#0f62fe"
@@ -62,6 +67,10 @@ class StorageProtectAdminPrivilegeAuditOperator(BaseOperator):
 
     def execute(self, context: Any) -> dict[str, Any]:
         validate_report_format(self.output_format)
+        normalize_allowed_system_admins(
+            self.allowed_system_admins,
+            fail_on_unexpected=self.fail_on_unexpected_system_admin,
+        )
         hook = StorageProtectHook(
             storage_protect_conn_id=self.storage_protect_conn_id,
             transport_override=self.transport,

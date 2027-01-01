@@ -1,6 +1,6 @@
 # Copyright 2026 storage-protect-airflow-provider contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Synthetic stand-in for the ``dsmadmc`` client; FAKE_CASE selects its behavior.
+"""Synthetic stand-in for ``dsmadmc``; ``fake_dsmadmc.json`` next to it selects its behavior.
 
 It exits with code 99 if the caller breaks a safety rule.
 """
@@ -31,7 +31,10 @@ if stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode) != 0o700:
 if sys.stdin.read() != "":
     violation("stdin is not empty")
 
-with open(path, "rb") as credentials, open(os.environ["FAKE_LOG"], "w") as log:
+with open(os.path.join(os.path.dirname(__file__), "fake_dsmadmc.json")) as file:
+    config = json.load(file)
+
+with open(path, "rb") as credentials, open(config["log"], "w") as log:
     names = ("HOME", "LC_ALL", "LANG", "DSM_DIR", "DSM_CONFIG", "DSM_LOG")
     json.dump(
         {
@@ -40,11 +43,12 @@ with open(path, "rb") as credentials, open(os.environ["FAKE_LOG"], "w") as log:
             "path": path,
             "credentials": credentials.read().decode(),
             "env": {name: os.environ.get(name) for name in names},
+            "env_names": sorted(os.environ),
         },
         log,
     )
 
-case = os.environ["FAKE_CASE"]
+case = config["case"]
 out, err = sys.stdout, sys.stderr
 if case == "rows":
     out.write("APP01   \tDOM_A\nAPP02\t\n")
@@ -131,5 +135,9 @@ elif case == "latin1":
     out.buffer.write(b"\xc1RV\xcdZ\tx\n")
 elif case == "csv":
     out.write('a,b\tsay "hi"\n\u00e1rv\u00edz\t\n')
+elif case == "formulas":
+    out.write("=1+1\t-5\n+x\t@y\nA=1\t5\n")
+elif case == "longline":
+    out.write("A\tB\n" + "x" * 300_000 + "\ty\n")
 else:
     violation(f"unknown case {case}")

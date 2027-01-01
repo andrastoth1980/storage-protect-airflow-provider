@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from storage_protect_airflow_provider.coercion import (
     normalize_server_row,
@@ -38,6 +38,7 @@ from storage_protect_airflow_provider.time_window import (
     to_utc,
     validate_max_age,
 )
+from storage_protect_airflow_provider.validation import validate_identifier
 
 PROCESS_COLUMNS = ("PROCESS_NUM", "PROCESS", "START_TIME")
 # The free-text MESSAGE must not be the first column (data rule T2).
@@ -2112,6 +2113,22 @@ def _effective_privilege(value: object, system: bool) -> bool | None:
     return to_yes_no(value)
 
 
+def normalize_allowed_system_admins(
+    names: Sequence[str] | None, *, fail_on_unexpected: bool
+) -> frozenset[str] | None:
+    """Validate the allowlist; enforcing it without one is an error, not a silent pass."""
+    if names is None:
+        if fail_on_unexpected:
+            raise StorageProtectConfigError(
+                "fail_on_unexpected_system_admin=True requires allowed_system_admins "
+                "(an empty list permits no system administrators)."
+            )
+        return None
+    if not isinstance(names, Sequence) or isinstance(names, (str, bytes)):
+        raise StorageProtectConfigError("allowed_system_admins must be a sequence of names.")
+    return frozenset(validate_identifier(name, "administrator").upper() for name in names)
+
+
 def evaluate_admin_privileges(
     admins: CommandResult,
     *,
@@ -2121,12 +2138,8 @@ def evaluate_admin_privileges(
     require_mfa_for_system: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Audit effective privileges. An empty allowlist permits no system administrators."""
-    if isinstance(allowed_system_admins, str):
-        raise StorageProtectConfigError("allowed_system_admins must be a sequence of names.")
-    allowed = (
-        {_required_name(name, "administrator") for name in allowed_system_admins}
-        if allowed_system_admins is not None
-        else None
+    allowed = normalize_allowed_system_admins(
+        allowed_system_admins, fail_on_unexpected=fail_on_unexpected_system_admin
     )
     rows: list[dict[str, Any]] = []
     unexpected_names: list[str] = []
@@ -2196,9 +2209,14 @@ def evaluate_server_health(
     fail_on_volume_errors: bool = True,
     check_certificate_expiry: bool = True,
     min_certificate_days: float = 30.0,
+    certificate_unsupported: Literal["fail", "ignore"] = "fail",
     clock_skew_tolerance: timedelta = timedelta(minutes=2),
 ) -> dict[str, Any]:
-    """Combine the independent snapshot queries into a bounded health summary."""
+    """Combine the independent snapshot queries into a bounded health summary.
+
+    ``certificate=None`` means that the server does not report the expiry date. This is an
+    issue unless ``certificate_unsupported`` is ``"ignore"``.
+    """
     now_utc = to_utc(now, None)
     servers = _records(status, SERVER_STATUS_COLUMNS)
     databases = _records(database, DB_BACKUP_COLUMNS)
@@ -2235,6 +2253,8 @@ def evaluate_server_health(
         cert = {"certificate_status": "disabled"}
     elif certificate is None:
         cert = {"certificate_status": "unsupported"}
+        if certificate_unsupported != "ignore":
+            issues.append("certificate_unsupported")
     else:
         expiry = evaluate_certificate_expiry(
             certificate,

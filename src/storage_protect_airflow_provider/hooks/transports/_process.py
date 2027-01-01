@@ -18,12 +18,14 @@ from types import TracebackType
 from storage_protect_airflow_provider.exceptions import (
     StorageProtectCommandError,
     StorageProtectConfigError,
+    StorageProtectProtocolError,
     StorageProtectTimeoutError,
 )
 
 log = logging.getLogger(__name__)
 
 MAX_STDERR_BYTES = 32 * 1024 * 1024
+DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024
 _CLEANUP_TIMEOUT_SECONDS = 5.0
 # After the kill, a descendant that left the process group may still hold a pipe open.
 _PIPE_GRACE_SECONDS = 1.0
@@ -38,11 +40,16 @@ class ClientProcess:
     """
 
     def __init__(
-        self, args: Sequence[str], env: Mapping[str, str], timeout_seconds: float | None
+        self,
+        args: Sequence[str],
+        env: Mapping[str, str],
+        timeout_seconds: float | None,
+        max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
     ) -> None:
         self._args = list(args)
         self._env = dict(env)
         self._timeout_seconds = timeout_seconds
+        self._max_line_bytes = max_line_bytes
         self._lock = threading.Lock()
         self._finished = False
         self._timed_out = False
@@ -150,8 +157,8 @@ class ClientProcess:
             return None
         return max(0.0, self._deadline + _PIPE_GRACE_SECONDS - time.monotonic())
 
-    def _read_stdout(self) -> Iterator[bytes]:
-        """Yield raw lines without waiting for the end of the pipe beyond the deadline."""
+    def _read_stdout(self) -> Iterator[tuple[bytes, bool]]:
+        """Yield raw lines with whether a line feed terminated each one."""
         if self._process.stdout is None:
             return
         descriptor = self._process.stdout.fileno()
@@ -163,14 +170,27 @@ class ClientProcess:
                 if not chunk:
                     break
                 *complete, pending = (pending + chunk).split(b"\n")
-                yield from complete
+                if max(map(len, (*complete, pending))) > self._max_line_bytes:
+                    raise StorageProtectProtocolError(
+                        f"dsmadmc printed a line longer than {self._max_line_bytes} bytes. Select "
+                        "fewer columns; for large queries use StorageProtectExportOperator."
+                    )
+                for line in complete:
+                    yield line, True
         if pending:
-            yield pending
+            yield pending, False
 
-    def lines(self) -> Iterator[str]:
-        """Yield ``stdout`` lines; only a line feed ends a line."""
+    def lines(self, max_bytes: int | None = None) -> Iterator[str]:
+        """Yield ``stdout`` lines, at most ``max_bytes`` in total; only a line feed ends a line."""
         warned = False
-        for raw_line in self._read_stdout():
+        total = 0
+        for raw_line, had_newline in self._read_stdout():
+            total += len(raw_line) + (1 if had_newline else 0)
+            if max_bytes is not None and total > max_bytes:
+                raise StorageProtectProtocolError(
+                    f"The dsmadmc output is larger than {max_bytes} bytes. Use "
+                    "StorageProtectExportOperator for large queries."
+                )
             try:
                 yield raw_line.decode("utf-8")
             except UnicodeDecodeError:

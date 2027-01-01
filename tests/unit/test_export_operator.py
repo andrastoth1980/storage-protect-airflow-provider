@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import csv
 import json
+import os
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -92,12 +94,56 @@ def test_doubtful_one_column_result_keeps_the_old_file(
     assert list(target.parent.iterdir()) == [target]
 
 
-def test_replacing_keeps_the_access_rights(export: Export, target: Path) -> None:
-    target.parent.mkdir()
-    target.write_text("old", encoding="utf-8")
-    target.chmod(0o600)
-    export("rows")
-    assert target.stat().st_mode & 0o777 == 0o600
+@pytest.mark.parametrize(
+    ("old_mode", "options", "new_mode"),
+    [
+        (None, {}, 0o600),
+        (0o666, {}, 0o600),
+        (0o640, {}, 0o600),
+        (None, {"preserve_existing_mode": True}, 0o600),
+        (0o640, {"preserve_existing_mode": True}, 0o640),
+        (0o666, {"preserve_existing_mode": True}, 0o660),
+        (0o755, {"preserve_existing_mode": True}, 0o640),
+    ],
+)
+def test_access_rights_of_the_export(
+    export: Export, target: Path, old_mode: int | None, options: dict[str, Any], new_mode: int
+) -> None:
+    if old_mode is not None:
+        target.parent.mkdir()
+        target.write_text("old", encoding="utf-8")
+        target.chmod(old_mode)
+    export("rows", **options)
+    assert target.stat().st_mode & 0o7777 == new_mode
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_mode_of_foreign_or_linked_files_is_not_preserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    own = tmp_path / "own.csv"
+    own.write_text("old", encoding="utf-8")
+    own.chmod(0o666)
+    link = tmp_path / "link.csv"
+    link.symlink_to(own)
+    assert StorageProtectExportOperator._preservable_mode(own) == 0o660
+    assert StorageProtectExportOperator._preservable_mode(link) is None
+    other_uid = os.geteuid() + 1
+    monkeypatch.setattr(os, "geteuid", lambda: other_uid)
+    assert StorageProtectExportOperator._preservable_mode(own) is None
+
+
+def test_csv_formulas_are_neutralized(export: Export, target: Path) -> None:
+    export("formulas", column_names=["=a", "b"])
+    assert _read_csv(target) == [["'=a", "b"], ["'=1+1", "'-5"], ["'+x", "'@y"], ["A=1", "5"]]
+    export("formulas", sanitize_formulas=False)
+    assert _read_csv(target) == [["a", "b"], ["=1+1", "-5"], ["+x", "@y"], ["A=1", "5"]]
+
+
+def test_jsonl_keeps_formulas(export: Export, target: Path) -> None:
+    export("formulas", output_format="jsonl", column_names=None)
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert json.loads(lines[0]) == ["=1+1", "-5"]
 
 
 def test_csv_without_header(export: Export, target: Path) -> None:

@@ -34,9 +34,9 @@ Independent, **read-only** provider for Apache Airflow® that queries and monito
 | `StorageProtectExportOperator` | Streams a large `SELECT` to a CSV or JSON Lines file (`dsmadmc` only) |
 | `StorageProtectCoverageAuditOperator` | Audits backup freshness and optional schedule membership for an expected set of nodes (adaptive `IN` batches + optional atomic report). A running or interrupted backup (`START > END`) reports `unknown` (`unfinished_backup`) even when the previous `BACKUP_END` is still fresh |
 | `StorageProtectCapacityReportOperator` | Reports `STGPOOLS` and `AUDITOCC` capacity/occupancy with optional `max_pct_utilized` policy (fails on unknown utilization or 0 pools when threshold is set) |
-| `StorageProtectServerHealthOperator` | Single read-only health snapshot (`STATUS`, `DB`, `STGPOOLS`, `VOLUMES`, `COLUMNS`-gated `CERTIFICATE_EXPIRE_DATE`) |
+| `StorageProtectServerHealthOperator` | Single read-only health snapshot (`STATUS`, `DB`, `STGPOOLS`, `VOLUMES`, `COLUMNS`-gated `CERTIFICATE_EXPIRE_DATE`). SP 8.1.27 has no such column, so the check fails there with `certificate_unsupported` unless you set `certificate_unsupported="ignore"` or `check_certificate_expiry=False` |
 | `StorageProtectNodeGovernanceAuditOperator` | Audits locked nodes (`NODES.LOCKED='YES'`) and nodes without schedule associations in an optional domain |
-| `StorageProtectAdminPrivilegeAuditOperator` | Audits `ADMINS` effective privileges (including `"** Included with system privilege **"`) and MFA/lock status without exposing contact details |
+| `StorageProtectAdminPrivilegeAuditOperator` | Audits `ADMINS` effective privileges (including `"** Included with system privilege **"`) and MFA/lock status without exposing contact details. `fail_on_unexpected_system_admin=True` requires `allowed_system_admins` |
 | `StorageProtectProcessSensor` | Waits for a background process and checks its closing message (`ANR0985I` / `ANR0986I`) matched by process ID inside the message text. Tracks completion state only — not skipped file counts (`ANR0230I` / `ANR0812I`) and not data integrity after `AUDIT CONTAINER` |
 | `StorageProtectEventSensor` | Waits until a client schedule has completed on every expected node. If a long-running backup skips the next scheduled start inside the window, that `Missed` event fails the sensor |
 | `StorageProtectDbBackupSensor` | Waits for a recent database backup (`DB.LAST_BACKUP_DATE` or type-specific `ACTLOG` `full` / `incr` / `snapshot` / `any` with retention proof) |
@@ -126,10 +126,12 @@ redirect its output to a file, even inside quotes.
 ## Connection
 
 Connection type: `ibm_storage_protect`. The default connection ID is `storage_protect_default`.
-Five non-boolean fields (`transport`, `server_timezone`, `api_version`, `dsmadmc_path`, `optfile`)
-are exposed as dedicated Connection UI form fields in Airflow 2.11–3.4 (via WTForms on Airflow
-2.11–3.1 and declarative `conn-fields` on Airflow 3.2+). Security-sensitive options (`verify_ssl`, `use_https`, `allow_write`) and `cli_timeout_seconds`
-stay in Extra JSON so an untouched UI checkbox can never disable TLS or HTTPS. `allow_write` is
+Three non-boolean fields (`transport`, `server_timezone`, `api_version`) are exposed as dedicated
+Connection UI form fields in Airflow 2.11–3.4 (via WTForms on Airflow 2.11–3.1 and declarative
+`conn-fields` on Airflow 3.2+). Security-sensitive options (`verify_ssl`, `use_https`, `allow_write`)
+and `cli_timeout_seconds` stay in Extra JSON so an untouched UI checkbox can never disable TLS or
+HTTPS. `dsmadmc_path` and `optfile` are also available only in Extra JSON, because they decide which
+program runs on the worker and with which options. `allow_write` is
 validated as a strict JSON boolean and is currently **reserved for future write support** — the
 provider stays strictly read-only even if `allow_write` is set to `true`.
 
@@ -151,10 +153,11 @@ provider stays strictly read-only even if `allow_write` is set to `true`.
 | `api_version` | `"1.0"` | Value of the `OC-API-Version` header |
 | `request_timeout_seconds` | `210` | Limit for a whole REST request |
 | `cli_timeout_seconds` | `3600` | Limit for a whole `dsmadmc` run, measured from its start; `null` for no limit |
-| `dsmadmc_path` | `"dsmadmc"` | Path of the client |
-| `optfile` | – | Client option `-optfile` |
-| `errorlogname` | – | Client option `-errorlogname` |
-| `dsm_dir`, `dsm_config`, `dsm_log` | – | Environment variables `DSM_DIR`, `DSM_CONFIG`, `DSM_LOG` of the client |
+| `max_response_bytes` | `67108864` (64 MiB) | Largest decompressed REST response, and largest `dsmadmc` output of a query that is not streamed. Does not limit `StorageProtectExportOperator` |
+| `dsmadmc_path` | `"dsmadmc"` | `"dsmadmc"` (found through `PATH`), or the absolute path of a file named `dsmadmc`. See [Operation](#operation) for `SP_ALLOWED_DSMADMC_DIRS` |
+| `optfile` | – | Client option `-optfile` (absolute path) |
+| `errorlogname` | – | Client option `-errorlogname` (absolute path) |
+| `dsm_dir`, `dsm_config`, `dsm_log` | – | Environment variables `DSM_DIR`, `DSM_CONFIG`, `DSM_LOG` of the client (absolute paths) |
 | `cli_locale` | `"en_US.UTF-8"` | Locale of the client. It must be a UTF-8 locale with English messages and **must be installed on the worker** (`locale -a`) |
 
 Example for `rest` with a private certificate authority:
@@ -200,9 +203,17 @@ StorageProtectExportOperator(
 ```
 
 The target file is written to a private (`0600`) temporary file and replaced atomically only after
-the client has finished successfully. Newly created export files have mode `0600`; replacing an
-existing regular file preserves its previous permissions. After an error the previous file is
-unchanged. If the query matches no rows, `empty_file_behavior` decides: `"write_header"` (default),
+the client has finished successfully. The export always has mode `0600`, even if it replaces a file
+with wider permissions. With `preserve_existing_mode=True` it keeps the owner and group read/write
+bits (`& 0o660`) of a replaced regular file that belongs to the same user, but not its group. After
+an error the previous file is unchanged.
+
+In CSV files, text that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading
+apostrophe, so that a spreadsheet does not run it as a formula. `dsmadmc` returns only text, so this
+includes negative numbers (`'-5`). Set `sanitize_formulas=False` if another program reads the file;
+JSON Lines files are never changed.
+
+If the query matches no rows, `empty_file_behavior` decides: `"write_header"` (default),
 `"empty"`, or `"skip"`. With `"skip"` an **older file stays in place** and the operator returns
 `output_path=None`, so check the return value before using the file (and note that Airflow still
 treats the task as `SUCCESS`, which will emit any static `outlets` configured on the task).

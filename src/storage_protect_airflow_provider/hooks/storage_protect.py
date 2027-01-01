@@ -25,10 +25,12 @@ from storage_protect_airflow_provider.hooks.transports.base import (
 )
 from storage_protect_airflow_provider.hooks.transports.cli import (
     DEFAULT_CLI_LOCALE,
+    DEFAULT_CLI_MAX_BYTES,
     DEFAULT_CLI_TIMEOUT_SECONDS,
     DsmadmcCliTransport,
 )
 from storage_protect_airflow_provider.hooks.transports.rest import (
+    DEFAULT_MAX_RESPONSE_BYTES,
     DEFAULT_REST_TIMEOUT_SECONDS,
     OperationsCenterRestTransport,
     build_base_url,
@@ -36,7 +38,11 @@ from storage_protect_airflow_provider.hooks.transports.rest import (
 from storage_protect_airflow_provider.parsers.redact import redacted_excerpt
 from storage_protect_airflow_provider.result import CommandResult
 from storage_protect_airflow_provider.time_window import get_server_zone
-from storage_protect_airflow_provider.validation import parse_strict_bool, validate_timeout
+from storage_protect_airflow_provider.validation import (
+    parse_strict_bool,
+    validate_byte_limit,
+    validate_timeout,
+)
 
 
 def _parse_verify_ssl(value: Any) -> bool | str:
@@ -194,6 +200,9 @@ class StorageProtectHook(BaseHook):
                 extra.get("request_timeout_seconds", DEFAULT_REST_TIMEOUT_SECONDS),
                 "request_timeout_seconds",
             ),
+            max_response_bytes=validate_byte_limit(
+                extra.get("max_response_bytes", DEFAULT_MAX_RESPONSE_BYTES), "max_response_bytes"
+            ),
         )
 
     def _build_cli_transport(self, extra: dict[str, Any]) -> DsmadmcCliTransport:
@@ -214,6 +223,9 @@ class StorageProtectHook(BaseHook):
             locale=_optional_text(extra, "cli_locale") or DEFAULT_CLI_LOCALE,
             timeout_seconds=(
                 None if timeout is None else validate_timeout(timeout, "cli_timeout_seconds")
+            ),
+            max_bytes=validate_byte_limit(
+                extra.get("max_response_bytes", DEFAULT_CLI_MAX_BYTES), "max_response_bytes"
             ),
         )
 

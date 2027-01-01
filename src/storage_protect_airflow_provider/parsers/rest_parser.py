@@ -43,6 +43,12 @@ _ERROR_KEYS = frozenset({"error", "errors"})
 # The only statuses at which a "no match" message may mean an empty result.
 _NO_MATCH_STATUSES = frozenset({200, 500})
 _LEADING_CODE_RE = re.compile(r"\s*(?:ANR|ANS|ANE)\d{4}[IWEKSD]\b")
+_EXCERPT_INPUT_CHARS = 16 * 1024
+
+
+def _excerpt(text: str) -> str:
+    """Cut the text before the redaction, whose patterns are slow on a large error response."""
+    return redacted_excerpt(text[:_EXCERPT_INPUT_CHARS])
 
 
 @dataclass
@@ -281,7 +287,7 @@ def parse_rest_response(status_code: int, body: str) -> CommandResult:
         unknown = []
 
     diagnostics = tuple(messages + unknown)
-    detail = redacted_excerpt("; ".join(f"{m.code} {m.text}" for m in diagnostics))
+    detail = _excerpt("; ".join(f"{m.code} {m.text}" for m in diagnostics))
     raise_for_failure_codes(
         diagnostics,
         source=f"{_SOURCE} (HTTP {status_code})",
@@ -314,7 +320,7 @@ def parse_rest_response(status_code: int, body: str) -> CommandResult:
         if found.tables or (detail and found.has_unknown_object):
             excerpt = detail
         else:
-            excerpt = redacted_excerpt(body)
+            excerpt = _excerpt(body)
         if status_code == 500 and not body.strip():
             excerpt = (
                 "empty response. Possible causes: invalid SQL, missing privilege or a server "
@@ -327,7 +333,7 @@ def parse_rest_response(status_code: int, body: str) -> CommandResult:
         )
 
     if found.has_error_field:
-        reason = detail or redacted_excerpt("; ".join(found.messages + found.unknown))
+        reason = detail or _excerpt("; ".join(found.messages + found.unknown))
         raise StorageProtectCommandError(
             f"{_SOURCE}: HTTP {status_code} with an error field: {reason}",
             return_code=status_code,

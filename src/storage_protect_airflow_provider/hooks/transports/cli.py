@@ -17,7 +17,10 @@ from storage_protect_airflow_provider.exceptions import (
     StorageProtectProtocolError,
 )
 from storage_protect_airflow_provider.hooks.transports._credentials import credentials_file
-from storage_protect_airflow_provider.hooks.transports._process import ClientProcess
+from storage_protect_airflow_provider.hooks.transports._process import (
+    DEFAULT_MAX_LINE_BYTES,
+    ClientProcess,
+)
 from storage_protect_airflow_provider.parsers.cli_parser import (
     ambiguous_edge_error,
     is_frame_line,
@@ -28,6 +31,8 @@ from storage_protect_airflow_provider.parsers.cli_parser import (
 )
 from storage_protect_airflow_provider.result import CommandResult
 from storage_protect_airflow_provider.validation import (
+    validate_absolute_path,
+    validate_byte_limit,
     validate_command,
     validate_identifier,
     validate_timeout,
@@ -35,6 +40,15 @@ from storage_protect_airflow_provider.validation import (
 
 DEFAULT_CLI_TIMEOUT_SECONDS = 3600.0
 DEFAULT_CLI_LOCALE = "en_US.UTF-8"
+DEFAULT_CLI_MAX_BYTES = 64 * 1024 * 1024
+
+CLIENT_NAME = "dsmadmc"
+# Set by the deployment, not by the connection: directories a custom dsmadmc_path may use.
+ALLOWED_CLIENT_DIRS_ENV = "SP_ALLOWED_DSMADMC_DIRS"
+# The worker environment holds secrets (AIRFLOW__*, AIRFLOW_CONN_*), so only these are passed on.
+_INHERITED_ENV_NAMES = frozenset(
+    {"PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "DSM_DIR", "DSM_CONFIG", "DSM_LOG"}
+)
 
 # Lines withheld while streaming: only the exit code tells whether they are data or errors.
 _HELD_BACK_LINES = 50
@@ -47,6 +61,37 @@ def _validate_credential(value: str | None, label: str) -> str:
     if any(character in value for character in "\r\n\x00"):
         raise StorageProtectConfigError(f"The {label} must not contain line breaks or NUL.")
     return value
+
+
+def _validate_client_path(path: str) -> str:
+    """Accept ``dsmadmc`` from the worker's PATH, or an absolute path to a file of that name."""
+    if path == CLIENT_NAME:
+        return path
+    validate_absolute_path(path, "dsmadmc_path")
+    if os.path.basename(path) != CLIENT_NAME:
+        raise StorageProtectConfigError(
+            f"dsmadmc_path must point to a file named {CLIENT_NAME!r}: {path!r}."
+        )
+    allowed = os.environ.get(ALLOWED_CLIENT_DIRS_ENV)
+    if allowed is not None:
+        directories = {
+            os.path.realpath(validate_absolute_path(entry, ALLOWED_CLIENT_DIRS_ENV))
+            for entry in allowed.split(os.pathsep)
+            if entry
+        }
+        resolved_parent = os.path.realpath(os.path.dirname(path))
+        resolved_target_parent = os.path.dirname(os.path.realpath(path))
+        if resolved_parent not in directories or resolved_target_parent not in directories:
+            raise StorageProtectConfigError(
+                f"dsmadmc_path {path!r} is not in a directory listed in {ALLOWED_CLIENT_DIRS_ENV}."
+            )
+    return path
+
+
+def _validate_optional_path(path: str | None, label: str) -> str | None:
+    if path is None:
+        return None
+    return validate_absolute_path(path, label)
 
 
 class DsmadmcCliTransport:
@@ -70,22 +115,26 @@ class DsmadmcCliTransport:
         errorlogname: str | None = None,
         locale: str = DEFAULT_CLI_LOCALE,
         timeout_seconds: float | None = DEFAULT_CLI_TIMEOUT_SECONDS,
+        max_bytes: int = DEFAULT_CLI_MAX_BYTES,
+        max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
     ) -> None:
         self.server_name = validate_identifier(server_name, "server_name")
         self.admin_id = _validate_credential(admin_id, "admin ID")
         self._password = _validate_credential(password, "password")
         if "UTF-8" not in locale.upper().replace("UTF8", "UTF-8"):
             raise StorageProtectConfigError(f"The client locale must be UTF-8, not {locale!r}.")
-        self.dsmadmc_path = dsmadmc_path
-        self.optfile = optfile
-        self.dsm_dir = dsm_dir
-        self.dsm_config = dsm_config
-        self.dsm_log = dsm_log
-        self.errorlogname = errorlogname
+        self.dsmadmc_path = _validate_client_path(dsmadmc_path)
+        self.optfile = _validate_optional_path(optfile, "optfile")
+        self.dsm_dir = _validate_optional_path(dsm_dir, "dsm_dir")
+        self.dsm_config = _validate_optional_path(dsm_config, "dsm_config")
+        self.dsm_log = _validate_optional_path(dsm_log, "dsm_log")
+        self.errorlogname = _validate_optional_path(errorlogname, "errorlogname")
         self.locale = locale
         if timeout_seconds is not None:
             timeout_seconds = validate_timeout(timeout_seconds, "timeout_seconds")
         self.timeout_seconds = timeout_seconds
+        self.max_bytes = validate_byte_limit(max_bytes, "max_bytes")
+        self.max_line_bytes = validate_byte_limit(max_line_bytes, "max_line_bytes")
 
     def _build_args(self, command: str, credentials_path: Path) -> list[str]:
         args = [
@@ -100,7 +149,11 @@ class DsmadmcCliTransport:
         return [*args, "-tab", "-dataonly=yes", command]
 
     def _build_env(self) -> dict[str, str]:
-        env = dict(os.environ)
+        env = {
+            name: value
+            for name, value in os.environ.items()
+            if name in _INHERITED_ENV_NAMES
+        }
         # The client stores the server certificate below HOME.
         env.setdefault("HOME", str(Path.home()))
         env["LC_ALL"] = env["LANG"] = self.locale
@@ -118,7 +171,10 @@ class DsmadmcCliTransport:
         with (
             credentials_file(self.admin_id, self._password) as path,
             ClientProcess(
-                self._build_args(command, path), self._build_env(), self.timeout_seconds
+                self._build_args(command, path),
+                self._build_env(),
+                self.timeout_seconds,
+                self.max_line_bytes,
             ) as process,
         ):
             yield process
@@ -130,7 +186,7 @@ class DsmadmcCliTransport:
         """
         validate_command(command, transport="dsmadmc")
         with self._run(command) as process:
-            stdout = "".join(f"{line}\n" for line in process.lines())
+            stdout = "".join(f"{line}\n" for line in process.lines(self.max_bytes))
             return_code, stderr = process.finish()
         return parse_cli_output(
             stdout, stderr, return_code, command=command, expected_columns=expected_columns

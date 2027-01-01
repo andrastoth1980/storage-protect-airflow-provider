@@ -1,12 +1,12 @@
 # Copyright 2026 storage-protect-airflow-provider contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Collect a read-only health snapshot, tolerating unsupported certificate columns."""
+"""Collect a read-only health snapshot of the server."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from storage_protect_airflow_provider._compat import (
     AirflowFailException,
@@ -22,6 +22,7 @@ from storage_protect_airflow_provider.evaluators import (
     evaluate_server_health,
     validate_threshold,
 )
+from storage_protect_airflow_provider.exceptions import StorageProtectConfigError
 from storage_protect_airflow_provider.hooks.storage_protect import StorageProtectHook
 from storage_protect_airflow_provider.result import CommandResult
 from storage_protect_airflow_provider.schema import execute_confirm_empty, has_columns
@@ -29,14 +30,20 @@ from storage_protect_airflow_provider.sql import build_select
 
 # SQL negation avoids the administrative client's redirection character.
 _VOLUME_FILTER = (
-    "access is null or not (access='READWRITE') or error_state is null or error_state='YES' "
+    "access is null or not (upper(access)='READWRITE') "
+    "or error_state is null or upper(error_state)='YES' "
     "or read_errors is null or not (read_errors=0) "
     "or write_errors is null or not (write_errors=0)"
 )
 
 
 class StorageProtectServerHealthOperator(BaseOperator):
-    """Collect a read-only health snapshot, tolerating unsupported certificate columns."""
+    """Collect a read-only health snapshot of the server.
+
+    Servers such as SP 8.1.27 do not report when their certificate expires. By default this
+    is the issue ``certificate_unsupported``; ``certificate_unsupported="ignore"`` only
+    records it, and ``check_certificate_expiry=False`` turns the certificate check off.
+    """
 
     template_fields: Sequence[str] = ("transport",)
     ui_color = "#0f62fe"
@@ -50,6 +57,7 @@ class StorageProtectServerHealthOperator(BaseOperator):
         fail_on_volume_errors: bool = True,
         check_certificate_expiry: bool = True,
         min_certificate_days: float = 30.0,
+        certificate_unsupported: Literal["fail", "ignore"] = "fail",
         storage_protect_conn_id: str = StorageProtectHook.default_conn_name,
         transport: str | None = None,
         **kwargs: Any,
@@ -61,6 +69,7 @@ class StorageProtectServerHealthOperator(BaseOperator):
         self.fail_on_volume_errors = fail_on_volume_errors
         self.check_certificate_expiry = check_certificate_expiry
         self.min_certificate_days = min_certificate_days
+        self.certificate_unsupported = certificate_unsupported
         self.storage_protect_conn_id = storage_protect_conn_id
         self.transport = transport
 
@@ -69,6 +78,8 @@ class StorageProtectServerHealthOperator(BaseOperator):
             validate_threshold(self.max_db_backup_age_hours, "max_db_backup_age_hours")
         if self.check_certificate_expiry:
             validate_threshold(self.min_certificate_days, "min_certificate_days")
+        if self.certificate_unsupported not in ("fail", "ignore"):
+            raise StorageProtectConfigError("certificate_unsupported must be 'fail' or 'ignore'.")
         hook = StorageProtectHook(
             storage_protect_conn_id=self.storage_protect_conn_id,
             transport_override=self.transport,
@@ -94,7 +105,12 @@ class StorageProtectServerHealthOperator(BaseOperator):
                 if has_columns(hook.execute, "STATUS", ("CERTIFICATE_EXPIRE_DATE",)):
                     certificate = query(CERT_STATUS_COLUMNS, "status")
                 else:
-                    self.log.info("STATUS.CERTIFICATE_EXPIRE_DATE is unsupported on this server.")
+                    self.log.warning(
+                        "This server has no STATUS.CERTIFICATE_EXPIRE_DATE, so the certificate "
+                        "expiry is unknown (certificate_unsupported=%r). Check it another way, "
+                        "then set certificate_unsupported='ignore'.",
+                        self.certificate_unsupported,
+                    )
         summary = evaluate_server_health(
             status,
             database,
@@ -108,6 +124,7 @@ class StorageProtectServerHealthOperator(BaseOperator):
             fail_on_volume_errors=self.fail_on_volume_errors,
             check_certificate_expiry=self.check_certificate_expiry,
             min_certificate_days=self.min_certificate_days,
+            certificate_unsupported=self.certificate_unsupported,
         )
         self.log.info("Server health summary: %s", summary)
         if self.fail_on_unhealthy and not summary["healthy"]:

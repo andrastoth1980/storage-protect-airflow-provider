@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 from collections.abc import Sequence
 from typing import Any, Literal
@@ -57,6 +58,26 @@ def validate_timeout(value: Any, label: str) -> float:
     if isinstance(value, bool) or not math.isfinite(seconds) or seconds <= 0:
         raise StorageProtectConfigError(f"{label} must be a positive number: {value!r}.")
     return seconds
+
+
+def validate_byte_limit(value: Any, label: str) -> int:
+    """Return a positive whole number of bytes."""
+    try:
+        limit = int(value) if isinstance(value, int | str) else 0
+    except ValueError:
+        limit = 0
+    if isinstance(value, bool) or limit <= 0:
+        raise StorageProtectConfigError(f"{label} must be a positive whole number: {value!r}.")
+    return limit
+
+
+def validate_absolute_path(value: str, label: str) -> str:
+    """Return ``value`` unchanged if it is an absolute path without control characters."""
+    if not isinstance(value, str) or _CONTROL_CHAR_RE.search(value):
+        raise StorageProtectConfigError(f"{label} must be text without control characters.")
+    if not os.path.isabs(value):
+        raise StorageProtectConfigError(f"{label} must be an absolute path: {value!r}.")
+    return value
 
 
 def resolve_expected_columns(

@@ -21,12 +21,25 @@ def validate_report_format(output_format: str) -> None:
         raise StorageProtectConfigError("output_format must be 'jsonl' or 'csv'.")
 
 
+def sanitize_csv_cell(value: Any) -> Any:
+    """Prefix text that a spreadsheet would run as a formula with an apostrophe."""
+    if isinstance(value, str) and (
+        value.startswith(("=", "+", "-", "@", "\t", "\r"))
+        or value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r"))
+    ):
+        return f"'{value}"
+    return value
+
+
 def write_report_atomic(
     path_str: str,
     output_format: Literal["jsonl", "csv"],
     report_rows: Iterable[dict[str, Any]],
     columns: Sequence[str],
+    *,
+    sanitize_formulas: bool = True,
 ) -> None:
+    """Replace the report file; ``sanitize_formulas`` only affects CSV."""
     target = Path(path_str)
     if target.is_dir():
         raise StorageProtectConfigError(f"output_path is a directory: {target}.")
@@ -50,7 +63,10 @@ def write_report_atomic(
             else:
                 writer = csv.DictWriter(file, fieldnames=list(columns))
                 writer.writeheader()
-                writer.writerows(report_rows)
+                for row in report_rows:
+                    if sanitize_formulas:
+                        row = {key: sanitize_csv_cell(value) for key, value in row.items()}
+                    writer.writerow(row)
             file.flush()
             os.fsync(file.fileno())
         os.replace(temporary, target)

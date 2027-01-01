@@ -18,7 +18,7 @@ from storage_protect_airflow_provider._connection_ui import (
     HOOK_NAME,
 )
 
-EXPECTED_WIDGET_KEYS = ("transport", "server_timezone", "api_version", "dsmadmc_path", "optfile")
+EXPECTED_WIDGET_KEYS = ("transport", "server_timezone", "api_version")
 
 
 def test_provider_info_declares_conn_fields_without_importing_hook() -> None:
@@ -32,6 +32,9 @@ def test_provider_info_declares_conn_fields_without_importing_hook() -> None:
 
     # Security-sensitive booleans and dual-meaning cli_timeout_seconds must never be UI checkboxes.
     for forbidden in ("verify_ssl", "use_https", "allow_write", "cli_timeout_seconds"):
+        assert forbidden not in entry["conn-fields"]
+    # These decide which program runs on the worker and with which options.
+    for forbidden in ("dsmadmc_path", "optfile"):
         assert forbidden not in entry["conn-fields"]
 
     ui = entry["ui-field-behaviour"]

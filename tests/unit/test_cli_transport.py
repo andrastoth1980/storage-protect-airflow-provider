@@ -84,7 +84,7 @@ def test_unsafe_commands_never_start_the_client(fake_client: Fake) -> None:
 def test_missing_client_is_a_configuration_error(fake_client: Fake, tmp_path: Path) -> None:
     client = fake_client("rows")
     with pytest.raises(StorageProtectConfigError):
-        _transport(dsmadmc_path=str(tmp_path / "missing")).execute(SELECT)
+        _transport(dsmadmc_path=str(tmp_path / "missing" / "dsmadmc")).execute(SELECT)
     assert list(client.credentials_base.iterdir()) == []
 
 

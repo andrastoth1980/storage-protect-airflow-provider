@@ -353,6 +353,7 @@ def test_evaluate_server_health_and_unsupported_cert() -> None:
         None,  # simulates SP 8.1.27 unsupported CERTIFICATE_EXPIRE_DATE
         now=NOW,
         server_timezone="UTC",
+        certificate_unsupported="ignore",
     )
     assert healthy["healthy"] is True
     assert healthy["certificate"]["certificate_status"] == "unsupported"
@@ -383,6 +384,7 @@ def test_evaluate_server_health_and_unsupported_cert() -> None:
         None,
         now=NOW,
         server_timezone="UTC",
+        certificate_unsupported="ignore",
     )
     assert skew_ok["healthy"] is True
     assert skew_ok["db_backup"]["age_hours"] == 0.0
@@ -530,7 +532,11 @@ def test_v021_exports_and_operators_and_sensors(
         return _volumes()
 
     monkeypatch.setattr(StorageProtectHook, "execute", fake_health)
-    health = StorageProtectServerHealthOperator(task_id="health").execute({})
+    with pytest.raises(AirflowFailException, match="certificate_unsupported"):
+        StorageProtectServerHealthOperator(task_id="health").execute({})
+    health = StorageProtectServerHealthOperator(
+        task_id="health_ignore", certificate_unsupported="ignore"
+    ).execute({})
     assert health["healthy"] is True
     assert health["certificate"]["certificate_status"] == "unsupported"
 

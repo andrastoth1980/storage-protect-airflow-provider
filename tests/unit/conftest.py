@@ -39,15 +39,15 @@ def fake_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[st
     base.mkdir()
     script = tmp_path / "dsmadmc"
     source = (Path(__file__).parent / "fake_dsmadmc.py").read_text(encoding="utf-8")
-    script.write_text(f"#!{sys.executable}\n{source}", encoding="utf-8")
+    script.write_text(f"#!{sys.executable} -Xutf8\n{source}", encoding="utf-8")
     script.chmod(0o755)
     log = tmp_path / "call.json"
     monkeypatch.setattr(_credentials, "_base_directory", lambda: base)
-    monkeypatch.setenv("FAKE_LOG", str(log))
-    monkeypatch.setenv("PYTHONUTF8", "1")
 
     def select(case: str) -> FakeClient:
-        monkeypatch.setenv("FAKE_CASE", case)
+        # A file, because the transport does not pass unknown environment variables on.
+        config = {"case": case, "log": str(log)}
+        (tmp_path / "fake_dsmadmc.json").write_text(json.dumps(config), encoding="utf-8")
         return FakeClient(script, log, base)
 
     return select

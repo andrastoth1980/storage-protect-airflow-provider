@@ -28,9 +28,10 @@ UI_PLACEHOLDERS: dict[str, str] = {
     "extra": '{"verify_ssl": true, "request_timeout_seconds": 210, "cli_timeout_seconds": 3600}',
 }
 
-# Five dedicated non-boolean fields. Security-sensitive fields (``verify_ssl``, ``use_https``,
+# Three dedicated non-boolean fields. Security-sensitive fields (``verify_ssl``, ``use_https``,
 # ``allow_write``) and dual-meaning ``cli_timeout_seconds`` (null = no limit) intentionally
 # stay in Extra JSON so an untouched UI checkbox can never silently disable TLS or HTTPS.
+# ``dsmadmc_path`` and ``optfile`` decide what runs on the worker, so the form does not offer them.
 CONN_FIELDS: dict[str, dict[str, Any]] = {
     "transport": {
         "label": "Transport",
@@ -55,16 +56,6 @@ CONN_FIELDS: dict[str, dict[str, Any]] = {
         "label": "REST API Version",
         "description": "Value of the OC-API-Version header (REST transport only).",
         "schema": {"type": ["string", "null"], "default": "1.0"},
-    },
-    "dsmadmc_path": {
-        "label": "dsmadmc Executable",
-        "description": "Path to the IBM Storage Protect dsmadmc binary (dsmadmc transport only).",
-        "schema": {"type": ["string", "null"], "default": "dsmadmc"},
-    },
-    "optfile": {
-        "label": "Client Options File",
-        "description": "Optional path passed to dsmadmc -optfile (dsmadmc transport only).",
-        "schema": {"type": ["string", "null"]},
     },
 }
 
