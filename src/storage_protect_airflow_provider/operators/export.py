@@ -147,11 +147,7 @@ class StorageProtectExportOperator(BaseOperator):
             st = os.lstat(target)
         except FileNotFoundError:
             return None
-        if (
-            not stat.S_ISREG(st.st_mode)
-            or st.st_uid != os.geteuid()
-            or st.st_gid != os.getegid()
-        ):
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_gid != os.getegid():
             return None
         return st.st_mode & 0o660
 

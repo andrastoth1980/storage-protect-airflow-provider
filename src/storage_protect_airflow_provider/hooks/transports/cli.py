@@ -149,11 +149,7 @@ class DsmadmcCliTransport:
         return [*args, "-tab", "-dataonly=yes", command]
 
     def _build_env(self) -> dict[str, str]:
-        env = {
-            name: value
-            for name, value in os.environ.items()
-            if name in _INHERITED_ENV_NAMES
-        }
+        env = {name: value for name, value in os.environ.items() if name in _INHERITED_ENV_NAMES}
         # The client stores the server certificate below HOME.
         env.setdefault("HOME", str(Path.home()))
         env["LC_ALL"] = env["LANG"] = self.locale
